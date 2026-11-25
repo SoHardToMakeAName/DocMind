@@ -1,0 +1,261 @@
+"""主图的五个节点。
+
+节点契约：
+  · 签名 (state) -> dict，返回的是【要更新到 state 的部分】，不是完整 state
+  · 外部依赖（llm）由 graph.py 用 functools.partial 注入，不碰全局变量
+
+图拓扑（见 graph.py）：
+    START → orchestrator ─┬─(action=search_document)→ search_document ─┐
+                           ├─(action=search_web)────→ search_web ───────┤
+                           ├─(action=clarify)───────→ human_feedback ───┤
+                           └─(action=answer)────────→ model → END        │
+                                                                          │
+                                        ┌─────────────────────────────────┘
+                                        └──→ orchestrator（回到循环）
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langgraph.types import interrupt
+
+from agent.prompts import CONTEXT_BLOCK_TEMPLATE, MODEL_PROMPT, ORCHESTRATOR_PROMPT
+from agent.retrieval import retrieve_local, search_web_tavily
+from agent.schemas import OrchestratorDecision
+from agent.state import RESET, RESET_FLAG, DocMindState
+
+
+# ═══════════════════════════════════════════════════════════
+# prepare_turn —— 每一轮开始时重置跨轮累积的状态
+# ═══════════════════════════════════════════════════════════
+def prepare_turn(state: DocMindState) -> dict:
+    """新一轮用户提问 → 清空上一轮的检索结果和计数。
+
+    为什么需要它：State 会被 checkpointer 持久化，同一 thread_id 跨轮延续。
+    不重置的话：
+      · search_count 一直累加 → 第 N 轮之后永久触发上限
+      · retrieved / sources 一直累加 → model 看到上一轮的检索内容
+
+    怎么判断"新一轮"：最后一条消息是 HumanMessage —— 用户刚发来的、
+    还没被任何节点回应过。（human_feedback 也会写 HumanMessage，
+    但它写在恢复之后，且不会重跑本节点，所以不影响。）
+
+    返回：三个重置哨兵
+    """
+    messages = state.get("messages", [])
+    if messages and isinstance(messages[-1], HumanMessage):
+        return {
+            "search_count": RESET,
+            "retrieved": [RESET_FLAG],
+            "sources": [RESET_FLAG],
+        }
+    return {}
+
+
+# ═══════════════════════════════════════════════════════════
+# orchestrator —— 决定下一步
+# ═══════════════════════════════════════════════════════════
+def orchestrator(state: DocMindState, llm: Any) -> dict:
+    """决定下一步：搜本地 / 搜网页 / 问用户 / 直接作答。
+
+    返回：action / search_query / clarification_question
+
+    用 structured output 而不是 tool_call —— 让路由变成【受约束的决策】，
+    这样 Day 6 评测时"路由正确率"是个可量化的指标，而不是自由发挥。
+    """
+    context = _format_context(state)
+
+    # ⚠️ method 必须显式指定，原因有三：
+    #  1. 默认的 "json_schema" 走 response_format={"type":"json_schema"}，
+    #     DeepSeek 不支持 → 400 "This response_format type is unavailable now"
+    #  2. "json_mode" 虽然 DeepSeek 支持，但它【不会把 schema 注入 prompt】——
+    #     模型看不到字段名，只能靠 prompt 文字去猜，格式错了就
+    #     OutputParserException
+    #  3. "function_calling" 把 schema 变成一个工具定义传给模型，
+    #     模型看得见完整 JSON Schema，而且 tool_choice 是【强制】的
+    #     （langchain_openai/chat_models/base.py:2878），
+    #     模型必须返回结构化决策，不会有自由发挥。
+    decision: OrchestratorDecision = llm.with_structured_output(
+        OrchestratorDecision, method="function_calling"
+    ).invoke(
+        [
+            SystemMessage(content=ORCHESTRATOR_PROMPT.format(context=context)),
+            *state["messages"],
+        ]
+    )
+
+    update: dict[str, Any] = {"action": decision.action}
+
+    if decision.action in ("search_document", "search_web"):
+        update["search_query"] = decision.query
+    elif decision.action == "clarify":
+        update["clarification_question"] = decision.question
+
+    return update
+
+
+# ═══════════════════════════════════════════════════════════
+# search_document —— 本地文档检索
+# ═══════════════════════════════════════════════════════════
+def search_document(state: DocMindState) -> dict:
+    """在用户上传的本地文档中检索。
+
+    返回：retrieved（追加） / sources（追加） / search_count（+1）
+
+    ⚠️ search_count 的 reducer 是 operator.add，所以这里返回【增量】1。
+    """
+    query = state.get("search_query", "")
+    hits = retrieve_local(query)
+
+    text, sources = _build_sources(hits, kind="document", state=state)
+
+    return {
+        "retrieved": [
+            {
+                "kind": "document",
+                "query": query,
+                "text": text,
+                # 最高分给 orchestrator 看，它要靠这个判断"本地结果够不够，
+                # 不够就升级去联网搜"
+                "best_score": max((h.get("score") or 0.0 for h in hits), default=0.0),
+                "hit_count": len(hits),
+            }
+        ],
+        "sources": sources,
+        "search_count": 1,
+    }
+
+
+# ═══════════════════════════════════════════════════════════
+# search_web —— 联网搜索
+# ═══════════════════════════════════════════════════════════
+def search_web(state: DocMindState) -> dict:
+    """联网搜索。
+
+    返回结构与 search_document 完全一致 —— 这样下游（model / 引用校验）
+    不用区分来源类型。
+    """
+    query = state.get("search_query", "")
+    hits = search_web_tavily(query)
+
+    text, sources = _build_sources(hits, kind="web", state=state)
+
+    return {
+        "retrieved": [
+            {
+                "kind": "web",
+                "query": query,
+                "text": text,
+                "best_score": max((h.get("score") or 0.0 for h in hits), default=0.0),
+                "hit_count": len(hits),
+            }
+        ],
+        "sources": sources,
+        "search_count": 1,
+    }
+
+
+# ═══════════════════════════════════════════════════════════
+# human_feedback —— 向用户澄清
+# ═══════════════════════════════════════════════════════════
+def human_feedback(state: DocMindState) -> dict:
+    """向用户提一个澄清问题，等回答后继续。
+
+    用 interrupt() 而不是 interrupt_before：
+      · interrupt() 在节点【内部】暂停，resume 时节点重跑，
+        interrupt() 直接返回用户的回答 —— 消息顺序天然正确
+        [用户提问, AI提问, 用户回答]
+      · 这个节点不调 LLM，重跑没有浪费
+
+    恢复方式：graph.invoke(Command(resume=用户回答), config)
+
+    另一种写法（参考项目用的）：compile(interrupt_before=["human_feedback"])，
+    用户回答用 graph.update_state(config, {"messages":[HumanMessage(...)]}) 注入。
+    那种方式恢复时要手动控制消息插入顺序，更容易出错。
+    """
+    question = state.get("clarification_question", "")
+
+    # 首次执行到这里会抛 GraphInterrupt；恢复时这里直接返回用户的回答
+    answer = interrupt({"question": question})
+
+    return {
+        "messages": [
+            AIMessage(content=question),
+            HumanMessage(content=str(answer)),
+        ]
+    }
+
+
+# ═══════════════════════════════════════════════════════════
+# model —— 基于检索内容写答案
+# ═══════════════════════════════════════════════════════════
+def model(state: DocMindState, llm: Any) -> dict:
+    """把检索内容拼进上下文，调 LLM 写出最终答案。
+
+    返回：messages（追加 AIMessage）
+    """
+    context = _format_context(state)
+
+    ai_msg = llm.invoke(
+        [
+            SystemMessage(content=MODEL_PROMPT.format(context=context)),
+            *state["messages"],
+        ]
+    )
+
+    return {"messages": [ai_msg]}
+
+
+# ═══════════════════════════════════════════════════════════
+# 内部工具函数
+# ═══════════════════════════════════════════════════════════
+def _format_context(state: DocMindState) -> str:
+    """把历次检索结果格式化成一段给 LLM 看的文本。"""
+    blocks = state.get("retrieved", [])
+    if not blocks:
+        return "(nothing retrieved yet)"
+
+    parts = []
+    for i, block in enumerate(blocks, start=1):
+        parts.append(
+            CONTEXT_BLOCK_TEMPLATE.format(
+                index=i,
+                kind=block.get("kind", "unknown"),
+                query=block.get("query", ""),
+                score=block.get("best_score", 0.0),
+                hits=block.get("hit_count", 0),
+                text=block.get("text", ""),
+            )
+        )
+    return "\n".join(parts)
+
+
+def _build_sources(
+    hits: list[dict], kind: str, state: DocMindState
+) -> tuple[str, list[dict]]:
+    """把检索命中转成 (可读文本, 结构化来源列表)。
+
+    source_id 全局唯一：偏移量取当前已有的 sources 数量。
+    """
+    offset = len(state.get("sources", []))
+    sources: list[dict] = []
+    chunks: list[str] = []
+
+    for i, hit in enumerate(hits):
+        source_id = f"S{offset + i + 1}"
+        snippet = hit.get("text", "")
+        sources.append(
+            {
+                "source_id": source_id,
+                "kind": kind,
+                "doc_title": hit.get("doc_title", ""),
+                "section_path": hit.get("section_path", ""),
+                "page_no": hit.get("page_no"),
+                "snippet": snippet,
+                "score": hit.get("score"),
+            }
+        )
+        chunks.append(f"--- {source_id} ---\n{snippet}")
+
+    return "\n\n".join(chunks), sources

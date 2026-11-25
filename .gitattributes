@@ -1,0 +1,17 @@
+# 统一换行符：仓库内存 LF，工作区自动转换（Windows 默认 CRLF）
+* text=auto
+
+*.py   text eol=lf
+*.md   text eol=lf
+*.sh   text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+
+# 二进制，不做换行符转换
+*.pdf   binary
+*.png   binary
+*.jpg   binary
+*.whl   binary
+*.sqlite binary

@@ -1,0 +1,112 @@
+"""图的组装 —— 主 agent。
+
+拓扑：
+    START → prepare_turn → orchestrator ─┬─(search_document)→ search_document ─┐
+                                          ├─(search_web)────→ search_web ───────┤
+                                          ├─(clarify)───────→ human_feedback ───┤
+                                          └─(answer)────────→ model → END       │
+                                                                                 │
+                                       ┌─────────────────────────────────────────┘
+                                       └──→ orchestrator（回到循环）
+
+模式参考：agentic-rag-for-dummies-main/project/rag_agent/graph.py
+  · partial(node_fn, llm=llm) 注入依赖   (:29-34)
+  · add_conditional_edges(节点, 路由函数, {键: 节点名}) 路径映射  (:37)
+  · compile(checkpointer=..., interrupt_before=[...])       (:59)
+"""
+from __future__ import annotations
+
+from functools import partial
+from pathlib import Path
+
+from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import END, START, StateGraph
+
+import config
+from agent.edges import route_after_orchestrator
+from agent.nodes import (
+    human_feedback,
+    model,
+    orchestrator,
+    prepare_turn,
+    search_document,
+    search_web,
+)
+from agent.state import DocMindState
+
+DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+
+
+def build_model() -> ChatOpenAI:
+    """构造 DeepSeek 客户端（OpenAI 兼容协议）。
+
+    ⚠️ 用 deepseek-chat，不要用 deepseek-reasoner
+       （reasoner 的 tool call 支持在不同版本/代理层有差异，
+         有的直接报 "Reasoning model does not support tools"）
+    """
+    return ChatOpenAI(
+        model=config.MAIN_MODEL_NAME,
+        api_key=config.MAIN_MODEL_API_KEY,
+        base_url=config.MAIN_MODEL_BASE_URL,
+        timeout=60,
+    )
+
+
+def get_checkpointer():
+    """持久化 checkpointer（上下文管理器，要用 with 打开）。
+
+    为什么必须有：
+      · 同一 thread_id 再 invoke 一次，会自动恢复上一轮的历史（多轮对话）
+      · 配合 interrupt 实现"暂停 → 用户回答 → 恢复"
+      · 不传的话每次 invoke 都是全新会话，多轮对话直接废掉
+
+    用法：
+        with get_checkpointer() as saver:
+            graph = build_graph(checkpointer=saver)
+
+    参考：agentic-rag-for-dummies 用 InMemorySaver（重启就丢），
+          这里用 SqliteSaver 落盘。
+    """
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    return SqliteSaver.from_conn_string(str(DATA_DIR / "checkpoints.sqlite"))
+
+
+def build_graph(checkpointer=None):
+    """组装并编译主图。"""
+    llm = build_model()
+
+    g = StateGraph(DocMindState)
+
+    # ── 节点 ──
+    g.add_node("prepare_turn", prepare_turn)
+    g.add_node("orchestrator", partial(orchestrator, llm=llm))
+    g.add_node("search_document", search_document)
+    g.add_node("search_web", search_web)
+    g.add_node("human_feedback", human_feedback)
+    g.add_node("model", partial(model, llm=llm))
+
+    # ── 边 ──
+    g.add_edge(START, "prepare_turn")
+    g.add_edge("prepare_turn", "orchestrator")
+
+    g.add_conditional_edges(
+        "orchestrator",
+        route_after_orchestrator,
+        {
+            "search_document": "search_document",
+            "search_web": "search_web",
+            "clarify": "human_feedback",
+            "answer": "model",
+        },
+    )
+
+    # 检索完 / 澄清完 → 回到 orchestrator 继续判断
+    g.add_edge("search_document", "orchestrator")
+    g.add_edge("search_web", "orchestrator")
+    g.add_edge("human_feedback", "orchestrator")
+
+    # 写完答案 → 结束
+    g.add_edge("model", END)
+
+    return g.compile(checkpointer=checkpointer)

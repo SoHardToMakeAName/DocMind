@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 环境与密钥
+.env
+
+# 本地数据（不入库）
+data/
+models/
+vendor/
+*.sqlite
+*.sqlite3
+
+# 索引与向量库
+qdrant/
+qdrant_db/
+parent_store/
+markdown_docs/
+
+# 日志与产物
+logs/
+*.log
+evolution_log.md
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store
