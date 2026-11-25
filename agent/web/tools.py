@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from langchain_core.tools import tool
 
-from retrieval.backend import search_web_tavily_multi
+from retrieval.backend import _hit_key, search_web_tavily_multi
 
 
 # ── 工具实现（真身）───────────────────────────────────────
@@ -25,13 +25,15 @@ def run_search(
     content_chars: int,
     timeout: int,
     search_depth: str,
+    seen_keys: set[str] | None = None,
 ) -> tuple[str, list[dict], list[dict]]:
     """执行一轮检索。
 
     返回 (给模型看的文本, 命中的 hit, 编好号的 sources)。
-    """
-    import config
 
+    ⚠️ seen_keys：跨轮去重。不同轮次往往会搜到同一批网页，
+       不去重的话父 agent 的来源列表会出现大量重复条目。
+    """
     queries = [q.strip() for q in (queries or []) if q and q.strip()][:max_queries]
     if not queries:
         return "NO_RESULTS", [], []
@@ -42,6 +44,11 @@ def run_search(
         timeout=timeout,
         search_depth=search_depth,
     )
+
+    # 跨轮去重
+    if seen_keys:
+        hits = [h for h in hits if _hit_key(h) not in seen_keys]
+
     hits = hits[:max_hits]
 
     sources: list[dict] = []

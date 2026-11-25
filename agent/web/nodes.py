@@ -21,6 +21,7 @@ from langchain_core.messages import (
 from agent.web.prompts import FINALIZE_PROMPT, PLAN_PROMPT
 from agent.web.state import WebState
 from agent.web.tools import WEB_TOOLS, run_search
+from retrieval.backend import _hit_key
 
 
 # ═══════════════════════════════════════════════════════════
@@ -66,43 +67,92 @@ def run_tools(
       · search 需要 state 里的 source_offset（编全局 S 号）和预算 —— 这些
         不能出现在给模型看的 tool 签名里
       · 编号要跨轮连续（第 2 轮的 S 号接着第 1 轮的排）
+
+    ⚠️ 两个必须处理的细节：
+      1. 模型可能在【一轮里发多个 search 调用】。所以本轮的检索式是
+         【总预算 max_queries】，不是每个调用各给 max_queries ——
+         否则模型一轮就能烧掉 3×3 个 Tavily 额度。
+      2. 多个调用的结果必须【累加】，不能互相覆盖（覆盖会丢数据）。
     """
     msgs = state.get("msgs", [])
     last = msgs[-1] if msgs else None
     calls = getattr(last, "tool_calls", None) or []
 
     out: list[Any] = []
-    updates: dict[str, Any] = {}
+    new_hits: list[dict] = []
+    new_sources: list[dict] = []
+    queries_used: list[str] = []
+    query_budget = max_queries  # 本轮总共允许的检索式数
+    report: str | None = None
+    searched = False  # 本轮是否真的执行过检索（哪怕结果全被去重）
+
+    # 跨轮去重用的 key 集合
+    seen_keys = {
+        (s.get("section_path") or "").strip().rstrip("/").lower()
+        for s in state.get("web_sources", [])
+    }
 
     for call in calls:
         name = call.get("name")
         args = call.get("args") or {}
 
         if name == "search":
-            queries = args.get("queries") or []
-            # ⚠️ 编号要跨轮连续：本轮的起点 = 起始 offset + 已积累的来源数
-            offset = state.get("source_offset", 0) + len(state.get("web_sources", []))
+            if query_budget <= 0:
+                # ⚠️ 必须给每个 tool_call 都回一条 ToolMessage，
+                #    否则会有悬空的 tool_call，下一次 API 调用直接报错
+                out.append(
+                    ToolMessage(
+                        content="本轮的检索式额度已用完。请先用现有材料判断够不够。",
+                        tool_call_id=call["id"],
+                        name="search",
+                    )
+                )
+                continue
+
+            raw_queries = [q for q in (args.get("queries") or []) if q and q.strip()]
+            queries = raw_queries[:query_budget]
+            query_budget -= len(queries)
+
+            # 编号要跨轮连续：本轮的起点 = 起始 offset + 已积累的来源数
+            offset = state.get("source_offset", 0) + len(state.get("web_sources", [])) + len(new_sources)
+
             text, hits, sources = run_search(
                 queries,
                 source_offset=offset,
-                max_queries=max_queries,
+                max_queries=len(queries),
                 max_results=max_results,
                 max_hits=max_hits,
                 content_chars=content_chars,
                 timeout=timeout,
                 search_depth=search_depth,
+                seen_keys=seen_keys,
             )
+            for h in hits:
+                seen_keys.add(_hit_key(h))
+
             out.append(ToolMessage(content=text, tool_call_id=call["id"], name="search"))
-            updates["hits"] = state.get("hits", []) + hits
-            updates["web_sources"] = state.get("web_sources", []) + sources
-            updates["queries"] = queries
-            updates["round"] = state.get("round", 0) + 1
+            searched = True
+            new_hits += hits
+            new_sources += sources
+            queries_used += queries
 
         elif name == "finish":
-            updates["report"] = args.get("report") or ""
+            report = (call.get("args") or {}).get("report") or ""
             out.append(
                 ToolMessage(content="已收工，报告已提交。", tool_call_id=call["id"], name="finish")
             )
+
+    updates: dict[str, Any] = {}
+    if searched:
+        updates["web_sources"] = state.get("web_sources", []) + new_sources
+        updates["hits"] = state.get("hits", []) + new_hits
+        updates["queries"] = queries_used
+        # 一轮 = 一次 plan 里做的检索（不管发了几个 search 调用）
+        # ⚠️ 即使这轮全被去重了（新来源为 0）也要计数 —— 否则模型可以
+        #    反复搜同样的词刷轮次，绕开预算上限
+        updates["round"] = (state.get("round") or 0) + 1
+    if report is not None:
+        updates["report"] = report
 
     return {"msgs": out, **updates}
 
