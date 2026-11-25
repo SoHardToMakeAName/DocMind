@@ -19,6 +19,13 @@ MAIN_MODEL_PROVIDER = "openai"
 MAIN_MODEL_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
 MAIN_MODEL_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
 
+# ── 联网搜索 ──────────────────────────────────────────────
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "")
+
+WEB_SEARCH_DEPTH = os.getenv("WEB_SEARCH_DEPTH", "basic")
+"""Tavily 的检索深度。basic = 1 额度/次，advanced = 2 额度/次（更准更慢）。
+调试/评测阶段用 basic，定稿评测时换 advanced 对比。"""
+
 # ── 预算控制（父 agent）─────────────────────────────────
 MAX_SEARCHES = 3
 """单轮对话内最多发起几次检索。超过后强制走 model 作答，

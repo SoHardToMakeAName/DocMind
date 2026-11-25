@@ -34,8 +34,18 @@ Decision rules:
 5. If a previous local search returned nothing useful (0 hits or a very low score)
    and the question needs information beyond the user's files — recent events,
    official documentation — choose "search_web" instead.
-6. Choose "clarify" ONLY when two different interpretations would lead to materially
-   different searches. Do not clarify just to be thorough.
+6. Choose "clarify" ONLY when:
+     - a web search report says some information is missing that ONLY the user can
+       provide (its 【缺口】 section says so). Then ask exactly that question, and
+       tell the user what was already searched and what was found; OR
+     - two different interpretations would lead to materially different searches.
+   Do NOT clarify just to be thorough. Do NOT clarify merely because a search came
+   back empty — an empty search is a finding, not a gap: report it and, if you can,
+   answer from general knowledge.
+7. The query you provide must be SELF-CONTAINED: a reader who has not seen this
+   conversation must know exactly what to look up. Never write "it", "that note",
+   "去年的那篇" or anything else that only makes sense in context. Put the topic,
+   the source and the specific angle into the query itself.
 
 Respond with a single JSON object matching the required schema.
 

@@ -33,6 +33,7 @@ from agent.main.nodes import (
     search_web,
 )
 from agent.main.state import DocMindState
+from agent.web.graph import build_web_graph
 from llm import build_model
 
 DATA_DIR = Path(__file__).resolve().parents[1] / "data"
@@ -61,13 +62,26 @@ def build_graph(checkpointer=None):
     """组装并编译主图。"""
     llm = build_model()
 
+    # 子 agent：联网搜索（阈值从 config 注入）
+    web_graph = build_web_graph(
+        llm=llm,
+        max_rounds=config.WEB_MAX_ROUNDS,
+        max_queries=config.WEB_MAX_QUERIES,
+        max_results=config.WEB_MAX_RESULTS,
+        max_hits=config.WEB_MAX_HITS,
+        content_chars=config.WEB_CONTENT_CHARS,
+        timeout=config.WEB_TIMEOUT,
+        search_depth=config.WEB_SEARCH_DEPTH,
+        max_evidence=config.WEB_MAX_EVIDENCE,
+    )
+
     g = StateGraph(DocMindState)
 
     # ── 节点 ──
     g.add_node("prepare_turn", prepare_turn)
     g.add_node("orchestrator", partial(orchestrator, llm=llm))
     g.add_node("search_document", search_document)
-    g.add_node("search_web", search_web)
+    g.add_node("search_web", partial(search_web, web_graph=web_graph))
     g.add_node("human_feedback", human_feedback)
     g.add_node("model", partial(model, llm=llm))
 

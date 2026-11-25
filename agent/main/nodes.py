@@ -23,7 +23,7 @@ from langgraph.types import interrupt
 from agent.main.prompts import CONTEXT_BLOCK_TEMPLATE, MODEL_PROMPT, ORCHESTRATOR_PROMPT
 from agent.main.schemas import OrchestratorDecision
 from agent.main.state import RESET, RESET_FLAG, DocMindState
-from retrieval.backend import retrieve_local, search_web_tavily
+from retrieval.backend import retrieve_local
 
 
 # ═══════════════════════════════════════════════════════════
@@ -132,23 +132,38 @@ def search_document(state: DocMindState) -> dict:
 # ═══════════════════════════════════════════════════════════
 # search_web —— 联网搜索
 # ═══════════════════════════════════════════════════════════
-def search_web(state: DocMindState) -> dict:
-    """联网搜索。
+def search_web(state: DocMindState, web_graph: Any) -> dict:
+    """调用联网子 agent（agent/web/）。
 
-    返回结构与 search_document 完全一致 —— 这样下游（model / 引用校验）
+    父 agent 只做两件事：
+      1. 给出【自包含】的 query（指代已消解过，子 agent 不需要看对话）
+      2. 接收它的报告，塞进 state 的 results / sources
+
+    为什么用【命令式调用】而不是把子图挂成主图的节点：
+      · 子 agent 内部的 tool_call / ToolMessage 不会污染父的 messages
+        （子图的消息通道叫 msgs，和父的 messages 不同名 → 不共享）
+      · source 的 S 号由父节点算好 offset 传进去，两边编号必然对得上
+      · 父的 state schema 不用被子 agent 的内部字段污染
+
+    返回结构与 search_document 完全一致 —— 下游（model / 引用校验）
     不用区分来源类型。
     """
     query = state.get("search_query", "")
-    hits = search_web_tavily(query)
+    offset = len(state.get("sources", []))
 
-    text, sources = _build_sources(hits, kind="web", state=state)
+    out = web_graph.invoke({"query": query, "source_offset": offset})
+
+    report = out.get("report", "")
+    sources = out.get("web_sources", [])
+    hits = out.get("hits", [])
 
     return {
         "results": [
             {
                 "kind": "web",
                 "query": query,
-                "text": text,
+                # text = 子 agent 的三段式报告（结论 / 依据 / 缺口）
+                "text": report,
                 "best_score": max((h.get("score") or 0.0 for h in hits), default=0.0),
                 "hit_count": len(hits),
             }
