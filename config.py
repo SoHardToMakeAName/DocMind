@@ -4,6 +4,7 @@
 （理由：Day 6 要用评测集反推阈值、Day 7 要调进化门禁）
 """
 import os
+from pathlib import Path
 
 from dotenv import load_dotenv
 
@@ -60,3 +61,13 @@ WEB_MAX_EVIDENCE = 5
 
 WEB_TIMEOUT = 30
 """单次 Tavily 调用的超时（秒）。"""
+
+# ── 信号采集（Day 7 自进化的燃料）────────────────────────
+SIGNAL_DB_PATH = os.getenv(
+    "SIGNAL_DB_PATH",
+    str(Path(__file__).resolve().parent / "data" / "signals.sqlite"),
+)
+"""轨迹库路径。数据在这里落盘 —— Day 6 评测和 Day 7 自进化都读它。
+
+⚠️ 必须【在线埋点】：轨迹是当时的行为记录，事后没法从状态反推。
+"""

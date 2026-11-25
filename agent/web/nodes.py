@@ -21,6 +21,7 @@ from langchain_core.messages import (
 from agent.web.prompts import FINALIZE_PROMPT, PLAN_PROMPT
 from agent.web.state import WebState
 from agent.web.tools import WEB_TOOLS, run_search
+from evolution.signals import record
 from retrieval.backend import _hit_key
 
 
@@ -46,6 +47,21 @@ def plan(state: WebState, llm: Any, max_rounds: int, max_evidence: int) -> dict:
     ]
 
     ai_msg = llm.bind_tools(WEB_TOOLS).invoke(messages)
+
+    # 🚨 在线埋点：plan 的每一次决策（打算搜什么 / 打算收工）
+    #    这是 Day 7 判断"检索策略好不好"最直接的证据
+    calls = getattr(ai_msg, "tool_calls", None) or []
+    record(
+        state.get("turn_id", ""),
+        "web",
+        "plan",
+        round=state.get("round"),
+        calls=[
+            {"name": c.get("name"), "args": c.get("args", {})} for c in calls
+        ],
+        content=(ai_msg.content if isinstance(ai_msg.content, str) else "")[:500],
+    )
+
     return {"msgs": [ai_msg]}
 
 
@@ -133,6 +149,16 @@ def run_tools(
             out.append(ToolMessage(content=text, tool_call_id=call["id"], name="search"))
             searched = True
             new_hits += hits
+
+            record(
+                state.get("turn_id", ""),
+                "web",
+                "search",
+                queries=queries,
+                hits=len(hits),
+                new_sources=len(sources),
+                round=(state.get("round") or 0) + 1,
+            )
             new_sources += sources
             queries_used += queries
 
@@ -192,6 +218,16 @@ def finalize(state: WebState, llm: Any, max_evidence: int) -> dict:
             *msgs,
             *extra,
         ]
+    )
+
+    # 🚨 在线埋点：预算耗尽强制收尾 —— 这是"搜得太多"的信号
+    record(
+        state.get("turn_id", ""),
+        "web",
+        "finalize",
+        round=state.get("round"),
+        sources=len(state.get("web_sources", [])),
+        dangling_calls=len(pending),
     )
 
     return {"msgs": extra + [ai_msg], "report": ai_msg.content}

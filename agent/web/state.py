@@ -30,6 +30,9 @@ class WebState(TypedDict):
     query: str
     """父 agent 给的自包含 query。"""
 
+    turn_id: str
+    """父 agent 这一轮的 id —— 信号采集器用它把子 agent 的动作挂到同一轮上。"""
+
     source_offset: int
     """父 agent 已有多少条 source —— 本次命中的 S 号从 offset+1 开始编。"""
 

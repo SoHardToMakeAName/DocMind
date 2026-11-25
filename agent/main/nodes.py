@@ -18,19 +18,21 @@ from __future__ import annotations
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.types import interrupt
 
 from agent.main.prompts import CONTEXT_BLOCK_TEMPLATE, MODEL_PROMPT, ORCHESTRATOR_PROMPT
 from agent.main.schemas import OrchestratorDecision
 from agent.main.state import RESET, RESET_FLAG, DocMindState
+from evolution.signals import get_store, new_turn_id, record
 from retrieval.backend import retrieve_local
 
 
 # ═══════════════════════════════════════════════════════════
 # prepare_turn —— 每一轮开始时重置跨轮累积的状态
 # ═══════════════════════════════════════════════════════════
-def prepare_turn(state: DocMindState) -> dict:
-    """新一轮用户提问 → 清空上一轮的检索结果和计数。
+def prepare_turn(state: DocMindState, config: RunnableConfig) -> dict:
+    """新一轮用户提问 → 清空上一轮的检索结果和计数，并开一个【信号采集窗口】。
 
     为什么需要它：State 会被 checkpointer 持久化，同一 thread_id 跨轮延续。
     不重置的话：
@@ -42,11 +44,19 @@ def prepare_turn(state: DocMindState) -> dict:
     还没被任何节点回应过。（human_feedback 也会写 HumanMessage，
     但它写在恢复之后，且不会重跑本节点，所以不影响。）
 
-    返回：四个重置哨兵
+    返回：四个重置哨兵 + 新一轮的 turn_id
     """
     messages = state.get("messages", [])
     if messages and isinstance(messages[-1], HumanMessage):
+        turn_id = new_turn_id()
+        thread_id = (config or {}).get("configurable", {}).get("thread_id", "")
+        user_input = messages[-1].content if isinstance(messages[-1].content, str) else ""
+
+        # 🚨 必须在线埋点：轨迹事后补不上
+        get_store().start_turn(turn_id, thread_id, user_input)
+
         return {
+            "turn_id": turn_id,
             "search_count": RESET,
             "clarify_count": RESET,
             "results": [RESET_FLAG],
@@ -94,6 +104,18 @@ def orchestrator(state: DocMindState, llm: Any) -> dict:
     elif decision.action == "clarify":
         update["clarification_question"] = decision.question
 
+    # 🚨 在线埋点：orchestrator 每次的决策都要留痕
+    #    （Day 7 要用它判断"哪种路由决策的成功率高"）
+    record(
+        state.get("turn_id", ""),
+        "main",
+        "decision",
+        action=decision.action,
+        query=decision.query,
+        question=decision.question,
+        had_results=bool(state.get("results")),
+    )
+
     return update
 
 
@@ -111,6 +133,16 @@ def search_document(state: DocMindState) -> dict:
     hits = retrieve_local(query)
 
     text, sources = _build_sources(hits, kind="document", state=state)
+
+    record(
+        state.get("turn_id", ""),
+        "main",
+        "search",
+        source="document",
+        query=query,
+        hits=len(hits),
+        best_score=max((h.get("score") or 0.0 for h in hits), default=0.0),
+    )
 
     return {
         "results": [
@@ -151,11 +183,31 @@ def search_web(state: DocMindState, web_graph: Any) -> dict:
     query = state.get("search_query", "")
     offset = len(state.get("sources", []))
 
-    out = web_graph.invoke({"query": query, "source_offset": offset})
+    out = web_graph.invoke(
+        {
+            "query": query,
+            "source_offset": offset,
+            "turn_id": state.get("turn_id", ""),
+        }
+    )
 
     report = out.get("report", "")
     sources = out.get("web_sources", [])
     hits = out.get("hits", [])
+
+    # 🚨 在线埋点：子 agent 这一轮干了什么
+    record(
+        state.get("turn_id", ""),
+        "main",
+        "search",
+        source="web",
+        query=query,
+        hits=len(hits),
+        sources=len(sources),
+        rounds=out.get("round"),
+        queries=out.get("queries", []),
+        has_gap="【缺口】" in (report or "") and "无" not in report.split("【缺口】")[-1][:6],
+    )
 
     return {
         "results": [
@@ -196,6 +248,15 @@ def human_feedback(state: DocMindState) -> dict:
     # 首次执行到这里会抛 GraphInterrupt；恢复时这里直接返回用户的回答
     answer = interrupt({"question": question})
 
+    # 🚨 在线埋点：追问是"多余追问"的高发区，Day 7 要靠它收紧 prompt
+    record(
+        state.get("turn_id", ""),
+        "main",
+        "clarify",
+        question=question,
+        answer=str(answer)[:500],
+    )
+
     return {
         "messages": [
             AIMessage(content=question),
@@ -221,6 +282,27 @@ def model(state: DocMindState, llm: Any) -> dict:
             SystemMessage(content=MODEL_PROMPT.format(context=context)),
             *state["messages"],
         ]
+    )
+
+    # 🚨 在线埋点：答案 + 这一轮的完整统计，Day 6/7 都要用
+    answer = ai_msg.content if isinstance(ai_msg.content, str) else str(ai_msg.content)
+    record(
+        state.get("turn_id", ""),
+        "main",
+        "answer",
+        answer=answer,
+        cited=sorted(
+            {s["source_id"] for s in state.get("sources", []) if s.get("source_id") in answer}
+        ),
+        search_count=state.get("search_count"),
+        clarify_count=state.get("clarify_count"),
+    )
+    get_store().end_turn(
+        state.get("turn_id", ""),
+        "answer",
+        search_count=state.get("search_count"),
+        clarify_count=state.get("clarify_count"),
+        sources=len(state.get("sources", [])),
     )
 
     return {"messages": [ai_msg]}

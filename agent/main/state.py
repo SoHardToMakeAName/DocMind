@@ -49,6 +49,10 @@ class DocMindState(MessagesState):
     """
 
     # ── orchestrator 的决策 ────────────────────────────────────
+    turn_id: str
+    """本轮对话的 id。由 prepare_turn 生成，用来给信号采集器串起
+    这一轮里发生的所有动作（父 agent + 子 agent）。"""
+
     action: str
     """orchestrator 决定的下一步。取值：
         "search_document" | "search_web" | "clarify" | "answer"
