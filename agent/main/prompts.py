@@ -39,7 +39,7 @@ Decision rules:
 
 Respond with a single JSON object matching the required schema.
 
-Retrieved material so far:
+Search results so far:
 {context}
 """
 
@@ -63,9 +63,9 @@ When the retrieved material does NOT cover the question:
   documents and ask them for more detail.
 
 Never invent facts about the user's documents. Cite only source ids that appear in
-the retrieved material below.
+the search results below.
 
-Retrieved material:
+Search results:
 {context}
 """
 

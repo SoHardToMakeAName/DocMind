@@ -19,13 +19,12 @@ from __future__ import annotations
 from functools import partial
 from pathlib import Path
 
-from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 
 import config
-from agent.edges import route_after_orchestrator
-from agent.nodes import (
+from agent.main.edges import route_after_orchestrator
+from agent.main.nodes import (
     human_feedback,
     model,
     orchestrator,
@@ -33,24 +32,10 @@ from agent.nodes import (
     search_document,
     search_web,
 )
-from agent.state import DocMindState
+from agent.main.state import DocMindState
+from llm import build_model
 
 DATA_DIR = Path(__file__).resolve().parents[1] / "data"
-
-
-def build_model() -> ChatOpenAI:
-    """构造 DeepSeek 客户端（OpenAI 兼容协议）。
-
-    ⚠️ 用 deepseek-chat，不要用 deepseek-reasoner
-       （reasoner 的 tool call 支持在不同版本/代理层有差异，
-         有的直接报 "Reasoning model does not support tools"）
-    """
-    return ChatOpenAI(
-        model=config.MAIN_MODEL_NAME,
-        api_key=config.MAIN_MODEL_API_KEY,
-        base_url=config.MAIN_MODEL_BASE_URL,
-        timeout=60,
-    )
 
 
 def get_checkpointer():
@@ -92,7 +77,11 @@ def build_graph(checkpointer=None):
 
     g.add_conditional_edges(
         "orchestrator",
-        route_after_orchestrator,
+        partial(
+            route_after_orchestrator,
+            max_searches=config.MAX_SEARCHES,
+            max_clarify=config.MAX_CLARIFY,
+        ),
         {
             "search_document": "search_document",
             "search_web": "search_web",

@@ -19,7 +19,37 @@ MAIN_MODEL_PROVIDER = "openai"
 MAIN_MODEL_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
 MAIN_MODEL_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
 
-# ── 预算控制 ──────────────────────────────────────────────
+# ── 预算控制（父 agent）─────────────────────────────────
 MAX_SEARCHES = 3
 """单轮对话内最多发起几次检索。超过后强制走 model 作答，
 防止 orchestrator 在"再搜一次"里打转。"""
+
+MAX_CLARIFY = 1
+"""单轮对话内最多追问用户几次。超过后强制走 model 作答，
+防止"问一句、答一句、再问一句"的无限循环。
+
+⚠️ 这是【防打转】的兜底，不是替模型做判断——
+   "该不该追问"由 orchestrator 决定，"追问几次为止"由这里兜底。
+"""
+
+# ── 预算控制（联网子 agent agent/web/）──────────────────
+WEB_MAX_ROUNDS = 2
+"""子 agent 最多检索几轮。超了强制走 finalize 收尾。"""
+
+WEB_MAX_QUERIES = 3
+"""每轮最多几个检索式（写进 plan 的 prompt，也用来截断模型多给的）。"""
+
+WEB_MAX_RESULTS = 5
+"""每次 Tavily 调用的 max_results。"""
+
+WEB_MAX_HITS = 10
+"""一轮检索下来保留的命中总数上限（超了按分数截断）。"""
+
+WEB_CONTENT_CHARS = 2000
+"""每条命中的正文截断长度（防止单条塞爆 context）。"""
+
+WEB_MAX_EVIDENCE = 5
+"""报告【依据】段最多列几条来源。"""
+
+WEB_TIMEOUT = 30
+"""单次 Tavily 调用的超时（秒）。"""

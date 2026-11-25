@@ -61,9 +61,16 @@ class DocMindState(MessagesState):
     """action=clarify 时，要问用户的问题"""
 
     # ── 检索结果 ──────────────────────────────────────────────
-    retrieved: Annotated[list[dict], _list_reducer]
-    """历次检索的原始结果块，累加；跨轮重置。
-    每项形如 {"kind": "document"|"web", "query": str, "text": str}"""
+    results: Annotated[list[dict], _list_reducer]
+    """历次检索的结果块，累加；跨轮重置。
+
+    每一块 = "一次检索的产出"，包含【材料】和【结论】两部分：
+      · 本地检索 → text 是原文片段
+      · 联网检索 → text 是子 agent 的三段式报告（结论/依据/缺口）
+
+    每项形如 {"kind": "document"|"web", "query": str, "text": str,
+              "best_score": float, "hit_count": int}
+    """
 
     sources: Annotated[list[dict], _list_reducer]
     """结构化来源列表，累加；跨轮重置。source_id 全局唯一（S1、S2…）。
@@ -76,4 +83,11 @@ class DocMindState(MessagesState):
 
     ⚠️ reducer 是累加，所以节点必须返回【增量】1，不能返回总数。
     ⚠️ 跨轮重置由 prepare_turn 节点负责（见 nodes.py）。
+    """
+
+    clarify_count: Annotated[int, _count_reducer]
+    """本轮已追问用户的次数，累加；跨轮重置。
+
+    上限由 config.MAX_CLARIFY 控制，超过后 edges 强制走 answer，
+    防止"问一句、答一句、再问一句"的无限循环。
     """

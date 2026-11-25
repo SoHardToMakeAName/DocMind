@@ -18,7 +18,7 @@ import sys
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.types import Command
 
-from agent.graph import build_graph, get_checkpointer
+from agent.main.graph import build_graph, get_checkpointer
 
 # Windows 控制台默认 GBK：
 #   · stdout 用 GBK → 打印 emoji 报 UnicodeEncodeError

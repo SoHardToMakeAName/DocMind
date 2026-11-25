@@ -5,7 +5,7 @@
     由 orchestrator 通过 structured output 决策，不走 tool_call
   · 这里的 tool 是【骨架之外的辅助能力】——LLM 在执行中按需展开
 
-  检索的底层实现只有一份，在 agent/retrieval.py。
+  检索的底层实现只有一份，在 retrieval/backend.py。
   本文件的 tool 只是把同一份结果包成字符串，让 LLM 能直接读。
 
 预留（后面几天填）：
@@ -16,7 +16,7 @@
 """
 from langchain_core.tools import tool
 
-from agent.retrieval import format_hits, retrieve_local, search_web_tavily
+from retrieval.backend import format_hits, retrieve_local, search_web_tavily
 
 
 class ToolFactoryMain:

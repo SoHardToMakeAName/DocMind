@@ -20,10 +20,10 @@ from typing import Any
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.types import interrupt
 
-from agent.prompts import CONTEXT_BLOCK_TEMPLATE, MODEL_PROMPT, ORCHESTRATOR_PROMPT
-from agent.retrieval import retrieve_local, search_web_tavily
-from agent.schemas import OrchestratorDecision
-from agent.state import RESET, RESET_FLAG, DocMindState
+from agent.main.prompts import CONTEXT_BLOCK_TEMPLATE, MODEL_PROMPT, ORCHESTRATOR_PROMPT
+from agent.main.schemas import OrchestratorDecision
+from agent.main.state import RESET, RESET_FLAG, DocMindState
+from retrieval.backend import retrieve_local, search_web_tavily
 
 
 # ═══════════════════════════════════════════════════════════
@@ -35,19 +35,21 @@ def prepare_turn(state: DocMindState) -> dict:
     为什么需要它：State 会被 checkpointer 持久化，同一 thread_id 跨轮延续。
     不重置的话：
       · search_count 一直累加 → 第 N 轮之后永久触发上限
-      · retrieved / sources 一直累加 → model 看到上一轮的检索内容
+      · clarify_count 一直累加 → 之后每一轮都不能再追问
+      · results / sources 一直累加 → model 看到上一轮的检索内容
 
     怎么判断"新一轮"：最后一条消息是 HumanMessage —— 用户刚发来的、
     还没被任何节点回应过。（human_feedback 也会写 HumanMessage，
     但它写在恢复之后，且不会重跑本节点，所以不影响。）
 
-    返回：三个重置哨兵
+    返回：四个重置哨兵
     """
     messages = state.get("messages", [])
     if messages and isinstance(messages[-1], HumanMessage):
         return {
             "search_count": RESET,
-            "retrieved": [RESET_FLAG],
+            "clarify_count": RESET,
+            "results": [RESET_FLAG],
             "sources": [RESET_FLAG],
         }
     return {}
@@ -111,7 +113,7 @@ def search_document(state: DocMindState) -> dict:
     text, sources = _build_sources(hits, kind="document", state=state)
 
     return {
-        "retrieved": [
+        "results": [
             {
                 "kind": "document",
                 "query": query,
@@ -142,7 +144,7 @@ def search_web(state: DocMindState) -> dict:
     text, sources = _build_sources(hits, kind="web", state=state)
 
     return {
-        "retrieved": [
+        "results": [
             {
                 "kind": "web",
                 "query": query,
@@ -183,7 +185,9 @@ def human_feedback(state: DocMindState) -> dict:
         "messages": [
             AIMessage(content=question),
             HumanMessage(content=str(answer)),
-        ]
+        ],
+        # 本轮已追问次数 +1（edges.py 用它做上限兜底，防连环追问）
+        "clarify_count": 1,
     }
 
 
@@ -212,7 +216,7 @@ def model(state: DocMindState, llm: Any) -> dict:
 # ═══════════════════════════════════════════════════════════
 def _format_context(state: DocMindState) -> str:
     """把历次检索结果格式化成一段给 LLM 看的文本。"""
-    blocks = state.get("retrieved", [])
+    blocks = state.get("results", [])
     if not blocks:
         return "(nothing retrieved yet)"
 

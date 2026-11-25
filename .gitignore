@@ -25,6 +25,7 @@ markdown_docs/
 logs/
 *.log
 evolution_log.md
+DEVELOPMENT_PLAN.md
 
 # 编辑器
 .vscode/
