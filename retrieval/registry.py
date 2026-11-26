@@ -48,6 +48,9 @@ class DocRegistry:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        # ⚠️ 必须设 row_factory，否则 fetchall() 返回的是 tuple，
+        #    dict(row) 会报 "dictionary update sequence element #0 has length 10"
+        self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
 
