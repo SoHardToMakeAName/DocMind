@@ -118,6 +118,13 @@ MAX_PARENT_HARD = 7500
 `[表格已截断]`。= MAX_PARENT_SIZE(2500) × 3
 """
 
+PDF_USE_TOC = os.getenv("PDF_USE_TOC", "1") not in ("0", "false", "False")
+"""是否用 PDF 内嵌目录（TOC）给页面标注章节路径。
+
+⚠️ TOC 只做【标注】，不改变切分边界（页仍然是切分单位）。
+没有目录的 PDF（实测 10 篇里 5 篇有）自动退回 "p.N"。
+"""
+
 HEADERS_TO_SPLIT_ON = (("#", "H1"), ("##", "H2"), ("###", "H3"))
 """md 的章节切分层级。和参考实现一致：只切 H1/H2/H3，H4 及更深留在正文里。"""
 

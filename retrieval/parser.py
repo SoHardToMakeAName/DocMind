@@ -129,8 +129,17 @@ def _parse_txt(path: Path) -> ParsedDoc:
 
 
 def _parse_pdf(path: Path) -> ParsedDoc:
-    """pdf：pymupdf4llm 转 markdown → 按页标记切 section。"""
+    """pdf：pymupdf4llm 转 markdown → 按页标记切 section。
+
+    section 边界 = **页**（转换后的 markdown 里没有标题可用）。
+    但如果 PDF 自带目录（TOC），会给每一页额外标注它属于哪个章节 ——
+    这样引用就能写成 `《CLIP.pdf》 > 3 Method > 3.2 Training (p.7)` 而不是
+    光秃秃的 `p.7`。
+
+    ⚠️ TOC 只做【标注】，不改变切分边界（页仍然是父块的切分单位）。
+    """
     md = _pdf_to_markdown(path)
+    page_paths = _pdf_page_paths(path) if config.PDF_USE_TOC else {}
 
     # 用带捕获组的 split：得到 [页1内容, "1", 页2内容, "2", …, 尾部空串]
     parts = PAGE_MARKER_RE.split(md)
@@ -140,7 +149,9 @@ def _parse_pdf(path: Path) -> ParsedDoc:
         content = parts[i].strip()
         if not content:
             continue  # 末尾那个空段（最后一页标记之后）直接丢掉
-        sections.append(Section(path=f"p.{page_no}", text=content, page_no=page_no))
+        # 有 TOC 用章节链，没有就退回 "p.N"
+        section_path = page_paths.get(page_no) or f"p.{page_no}"
+        sections.append(Section(path=section_path, text=content, page_no=page_no))
 
     return ParsedDoc(
         path=path,
@@ -149,6 +160,60 @@ def _parse_pdf(path: Path) -> ParsedDoc:
         char_len=len(md),
         sections=sections,
     )
+
+
+# ═══════════════════════════════════════════════════════════
+# PDF 目录（TOC）→ 每页的章节路径
+# ═══════════════════════════════════════════════════════════
+def _pdf_page_paths(path: Path) -> dict[int, str]:
+    """读 PDF 内嵌目录，算出每一页属于哪个章节。
+
+    返回 {页码: 章节祖先链}，比如 {7: "3 Method > 3.2 Training"}。
+    没有目录的 PDF 返回空 dict（调用方退回 "p.N"）。
+
+    ⚠️ 归属规则：**起始页 ≤ 该页 的最后一条 TOC 条目**说了算。
+       同一页有多个小节开始时（LaTeX 常见），后开始的那个"接管"这一页 ——
+       这是页级标注的固有精度损失（真要精确到半页，得按 TOC 的坐标切文本，
+       复杂度上一个台阶，暂不做）。
+    """
+    try:
+        import pymupdf
+
+        with pymupdf.open(path) as doc:
+            toc = doc.get_toc()  # [(level, title, page), …]
+    except Exception:  # noqa: BLE001 —— 读不到目录就退回按页
+        return {}
+
+    if not toc:
+        return {}
+
+    # 给每条 TOC 算出它的祖先链（用栈处理层级）
+    chains: list[tuple[int, str]] = []
+    stack: list[tuple[int, str]] = []
+    for level, title, page in toc:
+        title = (title or "").strip()
+        if not title or not page:
+            continue
+        while stack and stack[-1][0] >= level:
+            stack.pop()
+        stack.append((level, title))
+        chains.append((page, " > ".join(t for _, t in stack)))
+
+    if not chains:
+        return {}
+
+    # 按 (起始页, 原始顺序) 排好，然后每页取"最后一条起始页 ≤ 它"的
+    chains.sort(key=lambda item: item[0])
+    page_paths: dict[int, str] = {}
+    idx = 0
+    last_page = max(p for p, _ in chains)
+    for page in range(1, last_page + 1):
+        while idx < len(chains) and chains[idx][0] <= page:
+            idx += 1
+        if idx > 0:
+            # 最后一条 TOC 之后的页也归它（idx-1 指向当前生效的那条）
+            page_paths[page] = chains[idx - 1][1]
+    return page_paths
 
 
 # ═══════════════════════════════════════════════════════════
