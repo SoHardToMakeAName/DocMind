@@ -62,6 +62,30 @@ WEB_MAX_EVIDENCE = 5
 WEB_TIMEOUT = 30
 """单次 Tavily 调用的超时（秒）。"""
 
+# ── 文档库（入库源头）───────────────────────────────────
+DATA_DIR = Path(__file__).resolve().parent / "data"
+
+DOCUMENTS_DIR = Path(os.getenv("DOCUMENTS_DIR", str(DATA_DIR / "documents")))
+"""★ 主人放测试文档的目录。
+
+支持 .md / .txt / .pdf（扫描件 PDF 不行，没有 OCR）。
+文件保持原样，不改名不动内容 —— 引用要能回溯到用户的原始文件。
+
+也可以指向主人自己的 Obsidian vault（改环境变量即可）：
+    DOCUMENTS_DIR=D:/MyVault
+"""
+
+DOCUMENTS_MD_DIR = Path(os.getenv("DOCUMENTS_MD_DIR", str(DATA_DIR / "documents_md")))
+"""解析后的 markdown 中间产物（PDF→md）。可以随时重新生成，不用手动维护。"""
+
+REGISTRY_DB_PATH = Path(
+    os.getenv("REGISTRY_DB_PATH", str(DATA_DIR / "registry.sqlite"))
+)
+"""文档注册表（图搜索路径的节点表）。"""
+
+PARENT_STORE_DIR = Path(os.getenv("PARENT_STORE_DIR", str(DATA_DIR / "parent_store")))
+"""父块存储（RAG 路径）。"""
+
 # ── 信号采集（Day 7 自进化的燃料）────────────────────────
 SIGNAL_DB_PATH = os.getenv(
     "SIGNAL_DB_PATH",
