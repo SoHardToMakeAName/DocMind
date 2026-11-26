@@ -2,10 +2,12 @@
 
 【两个向量通道】
   · dense  ：Qwen3-Embedding-0.6B（本地，1024 维）—— 语义
-  · sparse ：BM25 —— 字面
-    ⚠️ fastembed 自带的 `Qdrant/bm25` 按【空白】分词，中文会被整句当成一个词，
-       等于没有 BM25。所以这里先自己做中文分词（ASCII 词 + 中文单字/二元组），
-       再把分好词的文本喂给 BM25 —— 它的空白分词正好把我们的 token 切开。
+  · sparse ：**Qdrant BM42** —— 字面
+
+  ⚠️ 为什么不用 `Qdrant/bm25`：它按【空白】分词，中文整句会被当成一个词
+     （实测 14 字的中文句 → 1 个 token，两段完全不同的中文 token 交集 = 0，
+      BM25 直接失效）。
+     BM42 用的是多语言 MiniLM 的分词器，中文能切出真正的词。
 
 【为什么不用 langchain_qdrant】
 本地嵌入式模式下 QdrantVectorStore **不会自动建 collection**，必须先显式
@@ -14,31 +16,17 @@ qdrant_client，行为完全可控。
 """
 from __future__ import annotations
 
-import re
 import threading
 from pathlib import Path
 
 import config
 
-# ── 中文友好的分词 ────────────────────────────────────────
-_ASCII_RE = re.compile(r"[a-zA-Z0-9_]+")
-_CJK_RE = re.compile(r"[一-鿿]+")
+SPARSE_MODEL = "Qdrant/bm42-all-minilm-l6-v2-attentions"
+"""稀疏模型。Qdrant 官方出品，多语言分词器（中文可用）。"""
 
-
-def zh_tokenize(text: str) -> str:
-    """ASCII 词 + 中文单字与二元组，用空格连接。
-
-    中文不做词典分词，用「字 + 二元组」是无依赖的经典做法，
-    对中文 BM25 的效果接近 jieba。
-    """
-    tokens: list[str] = []
-    for match in _ASCII_RE.finditer(text):
-        tokens.append(match.group(0).lower())
-    for match in _CJK_RE.finditer(text):
-        run = match.group(0)
-        tokens.extend(list(run))
-        tokens.extend(run[i : i + 2] for i in range(len(run) - 1))
-    return " ".join(tokens)
+FASTEMBED_CACHE = Path(
+    __file__).resolve().parents[1] / "models" / "fastembed_cache"
+"""fastembed 的模型缓存目录。放项目里，避免清系统临时目录就重下 88MB。"""
 
 
 # ── 嵌入模型 ──────────────────────────────────────────────
@@ -70,13 +58,16 @@ class Embedder:
             device=device,
             model_kwargs={"dtype": "float16"},
         )
-        self._dim = self._dense.get_sentence_embedding_dimension()
+        self._dim = self._dense.get_embedding_dimension()  # 老名字有 FutureWarning
 
         self._sparse = None
         if use_sparse:
             from fastembed import SparseTextEmbedding
 
-            self._sparse = SparseTextEmbedding(model_name="Qdrant/bm25")
+            FASTEMBED_CACHE.mkdir(parents=True, exist_ok=True)
+            self._sparse = SparseTextEmbedding(
+                model_name=SPARSE_MODEL, cache_dir=str(FASTEMBED_CACHE)
+            )
 
     @property
     def dim(self) -> int:
@@ -99,11 +90,12 @@ class Embedder:
         return vector.tolist()
 
     def embed_sparse(self, texts: list[str]) -> list[tuple[list[int], list[float]]]:
-        """稀疏向量（BM25）。先中文分词，再交给 BM25。"""
+        """稀疏向量（BM42）。"""
         if self._sparse is None:
             return []
-        tokenized = [zh_tokenize(t) for t in texts]
-        return [(s.indices.tolist(), s.values.tolist()) for s in self._sparse.embed(tokenized)]
+        return [
+            (s.indices.tolist(), s.values.tolist()) for s in self._sparse.embed(texts)
+        ]
 
 
 # ── Qdrant ────────────────────────────────────────────────

@@ -4,14 +4,13 @@
   · RAG 路径：父块 → parent_store/{doc_id}/{parent_id}.json；子块 → Qdrant
   · 图搜索路径：文档 → registry.sqlite（等 Day 3 接建边器）
 
-【doc_id 的三向匹配】（重新入库时如何认出"还是那个文档"）
-  1. 路径命中        → 同一份文档（改了内容）→ 沿用 doc_id
-  2. 内容哈希命中    → **改名了但内容没变** → 沿用 doc_id（图的边不会丢）
-  3. 都不命中        → 新文档 → 新 doc_id
+【ingest 是增量操作】
+已经入库的文档**不会再切一次** —— 按路径跳过。
+文档是不可变的：用户要改内容 = 删掉原文档，重新上传一份新的（新的 doc_id）。
+所以这里不处理"内容变了"的情况，也不做改名识别。
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import shutil
 import time
@@ -38,13 +37,9 @@ class IngestResult:
     n_sections: int
     n_parents: int
     n_children: int
-    reused: bool = False
-    """True = 沿用了已有的 doc_id（重新入库或改名）"""
+    skipped: bool = False
+    """True = 已经入库过，本次跳过（没有重新切分）"""
     error: str | None = None
-
-
-def content_hash(text: str) -> str:
-    return hashlib.sha1(text.encode("utf-8", errors="ignore")).hexdigest()[:16]
 
 
 def new_doc_id() -> str:
@@ -72,9 +67,13 @@ def ingest_directory(
     registry: DocRegistry | None = None,
     chunker: DocumentChunker | None = None,
     store=None,
+    force: bool = False,
     verbose: bool = True,
 ) -> list[IngestResult]:
-    """把一个目录里的所有文档入库。"""
+    """把目录里**还没入库**的文档入库。
+
+    force=True 时无视注册表，全部重新处理（改了切分参数后重建索引时用）。
+    """
     documents_dir = Path(documents_dir or config.DOCUMENTS_DIR)
     registry = registry or DocRegistry()
     chunker = chunker or DocumentChunker()
@@ -85,12 +84,17 @@ def ingest_directory(
         print(f"发现 {len(files)} 篇文档（{documents_dir}）")
 
     for i, path in enumerate(files, start=1):
-        result = _ingest_one(path, documents_dir, registry, chunker, store)
+        result = _ingest_one(path, documents_dir, registry, chunker, store, force)
         results.append(result)
         if verbose:
-            status = "✗ " + result.error if result.error else (
-                f"✓ {result.n_sections}节 → {result.n_parents}父 → {result.n_children}子"
-            )
+            if result.skipped:
+                status = "· 已入库，跳过"
+            elif result.error:
+                status = "✗ " + result.error
+            else:
+                status = (
+                    f"✓ {result.n_sections}节 → {result.n_parents}父 → {result.n_children}子"
+                )
             print(f"  [{i:>2}/{len(files)}] {path.name[:44]:<46} {status}")
 
     return results
@@ -102,8 +106,25 @@ def _ingest_one(
     registry: DocRegistry,
     chunker: DocumentChunker,
     store,
+    force: bool = False,
 ) -> IngestResult:
     rel_path = str(path.relative_to(documents_dir)).replace("\\", "/")
+
+    # ── 已入库？直接跳过，不重新切分 ──
+    existing = registry.find_by_path(rel_path)
+    if existing and not force:
+        row = registry.get(existing) or {}
+        return IngestResult(
+            path=rel_path,
+            doc_id=existing,
+            title=row.get("title", path.stem),
+            fmt=row.get("format", path.suffix.lstrip(".")),
+            char_len=row.get("char_len", 0),
+            n_sections=0,
+            n_parents=row.get("n_parents", 0),
+            n_children=row.get("n_children", 0),
+            skipped=True,
+        )
 
     try:
         parsed = parse_file(path)
@@ -120,16 +141,7 @@ def _ingest_one(
             error=f"{type(exc).__name__}: {exc}"[:200],
         )
 
-    doc_hash = content_hash("\n".join(s.text for s in parsed.sections))
-
-    # ── doc_id 三向匹配 ──
-    doc_id = registry.find_by_path(rel_path)
-    reused = doc_id is not None
-    if doc_id is None:
-        doc_id = registry.find_by_content_hash(doc_hash)  # 改名识别
-        reused = doc_id is not None
-    if doc_id is None:
-        doc_id = new_doc_id()
+    doc_id = existing or new_doc_id()
 
     parents, children = chunker.create_chunks(parsed, doc_id)
 
@@ -140,7 +152,6 @@ def _ingest_one(
     registry.upsert(
         doc_id=doc_id,
         path=rel_path,
-        content_hash=doc_hash,
         title=parsed.title,
         fmt=parsed.fmt,
         char_len=parsed.char_len,
@@ -159,7 +170,6 @@ def _ingest_one(
         n_sections=len(parsed.sections),
         n_parents=len(parents),
         n_children=len(children),
-        reused=reused,
     )
 
 

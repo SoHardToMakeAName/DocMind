@@ -23,7 +23,6 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
     doc_id       TEXT PRIMARY KEY,
     path         TEXT NOT NULL,
-    content_hash TEXT,
     title        TEXT NOT NULL,
     format       TEXT NOT NULL,
     char_len     INTEGER NOT NULL,
@@ -36,7 +35,6 @@ CREATE TABLE IF NOT EXISTS documents (
 );
 
 CREATE INDEX IF NOT EXISTS idx_documents_path ON documents(path);
-CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(content_hash);
 """
 
 
@@ -59,7 +57,6 @@ class DocRegistry:
         self,
         doc_id: str,
         path: str,
-        content_hash: str,
         title: str,
         fmt: str,
         char_len: int,
@@ -72,13 +69,12 @@ class DocRegistry:
         with self._lock:
             self._conn.execute(
                 "INSERT OR REPLACE INTO documents"
-                " (doc_id, path, content_hash, title, format, char_len, tags_json,"
-                "  summary, n_parents, n_children, ingested_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                " (doc_id, path, title, format, char_len, tags_json, summary,"
+                "  n_parents, n_children, ingested_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     doc_id,
                     path,
-                    content_hash,
                     title,
                     fmt,
                     char_len,
@@ -102,15 +98,6 @@ class DocRegistry:
         """按路径找 doc_id（重新入库时复用同一个 id）。"""
         row = self._conn.execute(
             "SELECT doc_id FROM documents WHERE path=?", (path,)
-        ).fetchone()
-        return row[0] if row else None
-
-    def find_by_content_hash(self, content_hash: str) -> str | None:
-        """按正文哈希找 doc_id —— 用于【改名识别】：路径变了但内容没变 → 同一个文档。"""
-        if not content_hash:
-            return None
-        row = self._conn.execute(
-            "SELECT doc_id FROM documents WHERE content_hash=? LIMIT 1", (content_hash,)
         ).fetchone()
         return row[0] if row else None
 
