@@ -86,6 +86,55 @@ REGISTRY_DB_PATH = Path(
 PARENT_STORE_DIR = Path(os.getenv("PARENT_STORE_DIR", str(DATA_DIR / "parent_store")))
 """父块存储（RAG 路径）。"""
 
+# ── 切分参数（父子块）───────────────────────────────────
+CHILD_CHUNK_SIZE = 500
+CHILD_CHUNK_OVERLAP = 100
+"""子块：照抄 agentic-rag-for-dummies 的参数。"""
+
+MIN_PARENT_SIZE = 1000
+MAX_PARENT_SIZE = 2500
+"""小档（文档 < 3000 字符）的父块大小。
+
+⚠️ 硬约束：MIN_PARENT_SIZE ≥ 2 × CHILD_CHUNK_SIZE —— 父块必须明显大于子块，
+   否则 small-to-big 只剩"被找到"没有"读得懂"。
+⚠️ 小档 MAX=2500 是按实测语料定的：17 篇笔记最长 2430 字符，
+   MAX=2000 会把一篇完整短文切成两半。
+"""
+
+PARENT_SIZE_BANDS = (
+    # (文档总字符数上限, MIN_PARENT_SIZE, MAX_PARENT_SIZE)
+    (3000, 1000, 2500),  # 小：短读书笔记
+    (20000, 1200, 3000),  # 中：md 技术文档
+    (float("inf"), 2000, 4000),  # 大：论文（参考实现原值）
+)
+"""自适应块大小分档。按【文档总字符数】选档。
+
+为什么按文档自适应：产品要同时伺候 500 字便签和 5 万字论文。
+安全前提：文档不可变（上传即定稿）→ 档位永不跳变 → parent_id 不会漂移。
+"""
+
+MAX_PARENT_HARD = 7500
+"""父块硬上限。装表格时可以突破 MAX_PARENT_SIZE，但超过这个就截断并标
+`[表格已截断]`。= MAX_PARENT_SIZE(2500) × 3
+"""
+
+HEADERS_TO_SPLIT_ON = (("#", "H1"), ("##", "H2"), ("###", "H3"))
+"""md 的章节切分层级。和参考实现一致：只切 H1/H2/H3，H4 及更深留在正文里。"""
+
+QDRANT_PATH = Path(os.getenv("QDRANT_PATH", str(DATA_DIR / "qdrant")))
+"""嵌入式 Qdrant 的本地目录。"""
+
+QDRANT_COLLECTION = os.getenv("QDRANT_COLLECTION", "child_chunks")
+"""子块向量集合名。"""
+
+EMBEDDING_MODEL_PATH = Path(
+    os.getenv(
+        "EMBEDDING_MODEL_PATH",
+        str(Path(__file__).resolve().parent / "models" / "Qwen__Qwen3-Embedding-0.6B"),
+    )
+)
+"""本地嵌入模型目录（不联网）。"""
+
 # ── 信号采集（Day 7 自进化的燃料）────────────────────────
 SIGNAL_DB_PATH = os.getenv(
     "SIGNAL_DB_PATH",
