@@ -16,6 +16,7 @@ qdrant_client，行为完全可控。
 """
 from __future__ import annotations
 
+import hashlib
 import threading
 from pathlib import Path
 
@@ -133,7 +134,18 @@ class VectorStore:
         )
 
     def upsert_children(self, children: list) -> int:
-        """写入子块。返回写入条数。"""
+        """把子块写进向量库。返回写入条数。
+
+        ┌─────────────────────────────────────────────────────────────┐
+        │ Qdrant 的一个 point = 三样东西：                            │
+        │   id      —— 唯一标识（Qdrant 只会按 id 覆盖/删除）          │
+        │   vector  —— 一个或多个向量（这里是 dense + sparse 两路）    │
+        │   payload —— 【除向量以外的一切】，任意 JSON                │
+        └─────────────────────────────────────────────────────────────┘
+
+        payload 必须**自包含**：检索时只查向量库，不会去读 parent_store，
+        所以检索结果要能直接展示/给 LLM/做引用校验，所需的字段都得在这里。
+        """
         from qdrant_client.models import PointStruct, SparseVector
 
         if not children:
@@ -145,22 +157,69 @@ class VectorStore:
 
         points = []
         for i, child in enumerate(children):
+            # ── payload：这个子块的"身份证 + 溯源信息" ──
             payload = {
+                # 【子块的唯一 id】格式 = f"{doc_id}_p{父块序号}_c{子块序号}"
+                #   例：d_265c2344_p0_c2
+                #   用途：① 幂等 upsert（同一 child_id 覆盖而不是重复插入）
+                #        ② Day 3 引用校验时逐条核对
                 "child_id": child.child_id,
+
+                # 【父块的 id】格式 = f"{doc_id}_p{父块序号}"
+                #   ★ 这是 small-to-big 的【连接点】：
+                #     检索命中的是子块（小、精准），但喂给 LLM 的是父块（大、完整）。
+                #     命中子块 → 用 parent_id 去 parent_store/{doc_id}/{parent_id}.json
+                #     取父块全文 → LLM 看到的是完整的段落，而不是 500 字的碎片。
                 "parent_id": child.parent_id,
+
+                # 【文档 id】= "d_" + uuid4 前 8 位
+                #   ★ 这是【图搜索路径】的节点 id：
+                #     图上的节点是"文档"（不是父块），四种建边机制全在文档之间连边。
+                #     RAG 路径用 parent_id，图搜索路径用 doc_id —— 两条路径唯一的交点。
                 "doc_id": child.doc_id,
+
+                # 【源文件名】例："CLIP.pdf" / "革命的动力学.txt"
+                #   用途：引用溯源要显示"这句话出自哪个文件"
                 "source": child.source,
+
+                # 【子块正文】—— 就是被向量化的那段文本
+                #   为什么要再存一份：检索命中后可以【直接】取用（给 LLM / 展示给用户），
+                #   不用再回查 parent_store；引用校验时也能核对"引用的原文是不是这段"。
                 "text": child.text,
+
+                # 【子块在父块内的序号】从 0 开始
+                #   用途：把父块里的子块按原顺序还原（引用多处时排序用）
                 "index": child.index,
+
+                # 【章节路径列表】例：["3.2 实验设置"] 或 ["p.3"] 或 ["革命的动力学"]
+                #   · md   → 标题祖先链（"A > B"）
+                #   · pdf  → 页号（"p.3"）
+                #   · txt  → 文件名（整篇是一个 section）
+                #   ★ 引用溯源的核心：用户看到的是"《某书》 > 3.2 实验设置"，
+                #     而不是"chunk #17"。是【列表】不是字符串，因为一个父块可能
+                #     合并了多个小节。
                 "section_paths": child.section_paths,
+
+                # 【这个子块是否整体是一张表格】
+                #   表格是被特殊保护过的（不拦腰截断），所以它的语义和普通文本块不同：
+                #   - 表格的"列"才是最小单位，不能按字符切
+                #   - 引用表格时要整张给，不能只给半张
                 "is_table": child.is_table,
             }
-            vector: dict = {"": dense[i]}
+
+            vector: dict = {"": dense[i]}  # "" = 未命名的 dense 向量
             if sparse:
                 indices, values = sparse[i]
                 if indices:
                     vector["sparse"] = SparseVector(indices=indices, values=values)
-            points.append(PointStruct(id=abs(hash(child.child_id)), vector=vector, payload=payload))
+
+            # ⚠️ point id 必须【跨进程确定】：Qdrant 按 id 覆盖，id 不稳定就会
+            #    重复插入而不是覆盖。
+            #    ❌ abs(hash(child_id)) —— Python 字符串哈希每个进程带随机盐
+            #       （实测同一字符串三个进程三个值）→ 重跑一次就多一份全量副本
+            #    ✅ sha1 取前 15 位十六进制 = 60 位，落在 Qdrant 的 uint64 范围内
+            point_id = int(hashlib.sha1(child.child_id.encode("utf-8")).hexdigest()[:15], 16)
+            points.append(PointStruct(id=point_id, vector=vector, payload=payload))
 
         self._client.upsert(collection_name=self.collection, points=points)
         return len(points)
