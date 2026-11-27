@@ -205,6 +205,12 @@ class VectorStore:
                 #   - 表格的"列"才是最小单位，不能按字符切
                 #   - 引用表格时要整张给，不能只给半张
                 "is_table": child.is_table,
+
+                # 【父块共有几个子块】
+                #   ★ 这是给 LLM 的判断依据：检索命中子块时，LLM 看到
+                #     「父块共 5 段，这是第 3 段」就能推断自己拿到的是**片段**，
+                #     从而决定要不要拉父块全文。没有它，LLM 只能盲判。
+                "parent_size": child.parent_size,
             }
 
             vector: dict = {"": dense[i]}  # "" = 未命名的 dense 向量

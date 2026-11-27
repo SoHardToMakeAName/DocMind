@@ -338,6 +338,10 @@ def _build_sources(
     """把检索命中转成 (可读文本, 结构化来源列表)。
 
     source_id 全局唯一：偏移量取当前已有的 sources 数量。
+
+    ⚠️ snippet 用 hit["snippet"]（命中依据），text 用 hit["text"]（材料）：
+       本地检索里 text 是【父块全文】、snippet 是【命中的那个子块】——
+       两者不是一回事，引用要指准出处，给 LLM 的材料要完整。
     """
     offset = len(state.get("sources", []))
     sources: list[dict] = []
@@ -345,7 +349,8 @@ def _build_sources(
 
     for i, hit in enumerate(hits):
         source_id = f"S{offset + i + 1}"
-        snippet = hit.get("text", "")
+        snippet = hit.get("snippet") or hit.get("text", "")
+        material = hit.get("text", "")
         sources.append(
             {
                 "source_id": source_id,
@@ -357,6 +362,6 @@ def _build_sources(
                 "score": hit.get("score"),
             }
         )
-        chunks.append(f"--- {source_id} ---\n{snippet}")
+        chunks.append(f"--- {source_id} ---\n{material}")
 
     return "\n\n".join(chunks), sources

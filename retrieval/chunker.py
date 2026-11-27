@@ -55,6 +55,13 @@ class ChildChunk:
     index: int
     section_paths: list[str]
     is_table: bool
+    parent_size: int = 1
+    """父块共有几个子块。
+
+    ⚠️ 这是给 LLM 的判断依据：检索命中子块时，LLM 看到「父块共 5 段，
+    这是第 3 段」就能推断自己拿到的是**片段**，从而决定要不要拉父块全文。
+    没有这个字段，LLM 只能盲判。
+    """
 
 
 # ═══════════════════════════════════════════════════════════
@@ -368,10 +375,11 @@ class DocumentChunker:
 
             # 改动 ③：表格整体成子块，不被拦腰斩断
             index = 0
+            parent_children: list[ChildChunk] = []
             for kind, segment in segments:
                 if kind == "table":
                     text = trim_table(segment, self.child_chunk_size)
-                    all_children.append(
+                    parent_children.append(
                         ChildChunk(
                             child_id=f"{parent_id}_c{index}",
                             parent_id=parent_id,
@@ -390,7 +398,7 @@ class DocumentChunker:
                     for piece in self.__child_splitter.split_text(segment):
                         if not piece.strip():
                             continue
-                        all_children.append(
+                        parent_children.append(
                             ChildChunk(
                                 child_id=f"{parent_id}_c{index}",
                                 parent_id=parent_id,
@@ -403,6 +411,11 @@ class DocumentChunker:
                             )
                         )
                         index += 1
+
+            # 每个子块都记下"父块共有几个子块" → LLM 判断自己拿到的是不是片段
+            for child in parent_children:
+                child.parent_size = len(parent_children)
+            all_children.extend(parent_children)
 
         return all_parents, all_children
 
