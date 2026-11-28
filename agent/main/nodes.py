@@ -420,8 +420,9 @@ def _build_sources(
     source_id 全局唯一：偏移量取当前已有的 sources 数量。
 
     ⚠️ snippet 用 hit["snippet"]（命中依据），text 用 hit["text"]（材料）：
-       本地检索里 text 是【父块全文】、snippet 是【命中的那个子块】——
-       两者不是一回事，引用要指准出处，给 LLM 的材料要完整。
+       本地检索里 text 可能是【父块全文】也可能是【命中的子块片段】
+       （长父块是片段，LLM 需要时会自己调 read_parent 拉全文）——
+       两者不是一回事，引用要指准出处，给 LLM 的材料要够用。
     """
     offset = len(state.get("sources", []))
     sources: list[dict] = []

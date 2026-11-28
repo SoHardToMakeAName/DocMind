@@ -83,6 +83,7 @@ def build_graph(checkpointer=None):
         max_evidence=config.DOC_MAX_EVIDENCE,
         graph_max_docs=config.GRAPH_MAX_DOCS,
         graph_max_hits=config.GRAPH_MAX_HITS,
+        max_read_rounds=config.DOC_MAX_READ_ROUNDS,
     )
 
     g = StateGraph(DocMindState)

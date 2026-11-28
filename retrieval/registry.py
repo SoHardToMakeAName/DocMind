@@ -108,6 +108,31 @@ class DocRegistry:
         ).fetchone()
         return row[0] if row else None
 
+    def update_tags(self, doc_id: str, tags: list[str]) -> None:
+        """只改 tag（不动内容、不重新切分、不重新向量化）。
+
+        tag 是纯元数据 —— 改它不需要重建索引。
+        """
+        with self._lock:
+            self._conn.execute(
+                "UPDATE documents SET tags_json = ? WHERE doc_id = ?",
+                (json.dumps(tags or [], ensure_ascii=False), doc_id),
+            )
+            self._conn.commit()
+
+    def update_summary(self, doc_id: str, summary: str) -> None:
+        """只改摘要（不动内容、不重新切分、不重新向量化）。
+
+        ⚠️ 摘要变了需要重新 embedding（见 retrieval/doc_summary_store.py），
+           但【不需要】重新切分 —— 切分只跟正文有关。
+        """
+        with self._lock:
+            self._conn.execute(
+                "UPDATE documents SET summary = ? WHERE doc_id = ?",
+                (summary, doc_id),
+            )
+            self._conn.commit()
+
     def get(self, doc_id: str) -> dict | None:
         cur = self._conn.execute(
             "SELECT * FROM documents WHERE doc_id=?", (doc_id,)

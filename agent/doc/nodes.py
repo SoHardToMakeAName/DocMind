@@ -12,10 +12,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 
 from agent.doc.prompts import ANSWER_PROMPT, ROUTER_PROMPT
 from agent.doc.state import DocState
+from agent.doc.tools import DOC_TOOLS, read_parent as read_parent_tool
 from evolution.signals import record
 from retrieval.backend import read_parent, retrieve_by_doc_ids, retrieve_local
 from retrieval.doc_graph import personalized_pagerank
@@ -215,12 +216,25 @@ def graph_search(
 # ═══════════════════════════════════════════════════════════
 # answer —— 判断够不够 + 写报告
 # ═══════════════════════════════════════════════════════════
-def answer(state: DocState, llm: Any, max_evidence: int = 5) -> dict:
+def answer(
+    state: DocState,
+    llm: Any,
+    max_evidence: int = 5,
+    max_read_rounds: int = 2,
+) -> dict:
     """根据检索到的材料写三段式报告。
 
     ⚠️ query 不明确时（router 判 false），这里【不检索、不作答】，
        只写一份"需要向用户澄清"的报告 —— 父 agent 读到【缺口】段
        就会去追问用户。
+
+    【read_parent 工具循环】
+    长父块（> PARENT_FULL_CHARS）检索时只给了片段。
+    LLM 如果发现片段不够（比如定义的前提、论证的结论、表格的下半部分），
+    就调 read_parent 拉全文 —— 这一步由 LLM 决定，不固定展开。
+
+    ⚠️ 循环有上限（max_read_rounds）：防死循环。
+       每轮可能拉多个父块，但轮数封顶。
     """
     query = state.get("query", "")
 
@@ -246,17 +260,70 @@ def answer(state: DocState, llm: Any, max_evidence: int = 5) -> dict:
         )
         return {"report": report}
 
-    # ── 分支二：正常作答 ──
+    # ── 分支二：正常作答（带 read_parent 工具循环）──
     context = _format_context(state)
+    messages: list[Any] = [
+        SystemMessage(content=ANSWER_PROMPT.format(max_evidence=max_evidence)),
+        HumanMessage(content=f"问题：{query}\n\n检索到的材料：\n\n{context}"),
+    ]
 
-    ai_msg = llm.invoke(
-        [
-            SystemMessage(content=ANSWER_PROMPT.format(max_evidence=max_evidence)),
-            HumanMessage(content=f"问题：{query}\n\n检索到的材料：\n\n{context}"),
-        ]
-    )
+    expanded: list[str] = []
+    ai_msg = None
 
-    report = ai_msg.content if isinstance(ai_msg.content, str) else str(ai_msg.content)
+    llm_with_tools = llm.bind_tools(DOC_TOOLS)
+    for round_no in range(max_read_rounds):
+        ai_msg = llm_with_tools.invoke(messages)
+
+        calls = getattr(ai_msg, "tool_calls", None) or []
+        if not calls:
+            break
+
+        messages.append(ai_msg)
+        for call in calls:
+            parent_id = (call.get("args") or {}).get("parent_id", "")
+            # ⚠️ StructuredTool 用 .invoke()，没有 .fn 属性
+            text = read_parent_tool.invoke({"parent_id": parent_id})
+            expanded.append(parent_id)
+            messages.append(
+                ToolMessage(
+                    content=text,
+                    tool_call_id=call["id"],
+                    name=call.get("name", "read_parent"),
+                )
+            )
+
+        record(
+            state.get("turn_id", ""),
+            "doc",
+            "read_parent",
+            round=round_no + 1,
+            parents=expanded,
+        )
+
+    # ── 兜底：轮数用完了还没收工 → 强制出报告 ──
+    if ai_msg is None:
+        report = "【结论】\n检索没有返回可用材料。\n\n【依据】\n无\n\n【缺口】\n本地文档库中没有相关内容。"
+    else:
+        content = ai_msg.content
+        report = content if isinstance(content, str) else str(content)
+
+        # ⚠️ 最后一轮还在调工具 → 说明模型没写报告。补一条 ToolMessage
+        #    让 tool_call 不悬空，然后强制它收工。
+        pending = getattr(ai_msg, "tool_calls", None) or []
+        if pending:
+            answered = {m.tool_call_id for m in messages if isinstance(m, ToolMessage)}
+            for call in pending:
+                if call["id"] not in answered:
+                    messages.append(
+                        ToolMessage(
+                            content="已达到读取父块的次数上限，请用现有材料作答。",
+                            tool_call_id=call["id"],
+                            name=call.get("name", "read_parent"),
+                        )
+                    )
+            final = llm.invoke(messages)
+            content = final.content
+            report = content if isinstance(content, str) else str(content)
 
     record(
         state.get("turn_id", ""),
@@ -265,6 +332,7 @@ def answer(state: DocState, llm: Any, max_evidence: int = 5) -> dict:
         clear=True,
         hits=len(state.get("hits", [])) + len(state.get("graph_hits", [])),
         sources=len(state.get("doc_sources", [])),
+        parents_expanded=len(expanded),
     )
 
     return {"report": report}
@@ -274,7 +342,11 @@ def answer(state: DocState, llm: Any, max_evidence: int = 5) -> dict:
 # 内部工具函数
 # ═══════════════════════════════════════════════════════════
 def _format_context(state: DocState) -> str:
-    """把父块材料整理成给模型看的文本（带 S 号）。"""
+    """把父块材料整理成给模型看的文本（带 S 号）。
+
+    ⚠️ 片段（长父块）要标出来，让模型知道"这只是片段，
+       要全文可以调 read_parent"。
+    """
     sources = state.get("doc_sources", [])
     hits = list(state.get("hits", [])) + list(state.get("graph_hits", []))
 
@@ -290,6 +362,18 @@ def _format_context(state: DocState) -> str:
         path = src.get("section_path", "")
         if path:
             header += f" > {path}"
-        chunks.append(f"{header}\n{hit.get('text', '')}")
+        # parent_id 要给模型 —— 它调 read_parent 时要用
+        if hit.get("parent_id"):
+            header += f"  [parent_id={hit['parent_id']}]"
+
+        text = hit.get("text", "")
+        if not hit.get("text_is_full", True):
+            n = hit.get("parent_char_len", 0)
+            text = (
+                f"{text}\n\n"
+                f"（以上是命中片段，完整父块约 {n} 字。"
+                f"若上下文不足，调用 read_parent('{hit.get('parent_id', '')}') 取全文。）"
+            )
+        chunks.append(f"{header}\n{text}")
 
     return "\n\n".join(chunks)

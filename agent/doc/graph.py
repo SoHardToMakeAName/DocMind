@@ -26,6 +26,7 @@ def build_doc_graph(
     max_evidence: int = 5,
     graph_max_docs: int = 10,
     graph_max_hits: int = 5,
+    max_read_rounds: int = 2,
 ):
     """组装并编译本地检索子图。
 
@@ -47,7 +48,15 @@ def build_doc_graph(
             max_hits=graph_max_hits,
         ),
     )
-    g.add_node("answer", partial(answer, llm=llm, max_evidence=max_evidence))
+    g.add_node(
+        "answer",
+        partial(
+            answer,
+            llm=llm,
+            max_evidence=max_evidence,
+            max_read_rounds=max_read_rounds,
+        ),
+    )
 
     # ── 边 ──
     g.add_edge(START, "router")

@@ -80,6 +80,18 @@ The material is NOT sufficient either if the question turned out to depend on
 information only the user has — then 【缺口】 should ask the user for it and
 the parent agent will ask.
 
+## When a retrieved excerpt is not enough
+
+Some material is only an EXCERPT — the sentences that matched the query — with
+the surrounding context missing. When that happens, and the missing context
+would change your answer (a definition's premises, an argument's conclusion,
+the rows of a table below the match), call `read_parent` with that
+excerpt's `parent_id` to get the full chunk, then answer.
+
+Call it only when you actually need it. Reading a parent you do not need
+wastes context for nothing. If the excerpt already answers the question,
+answer from the excerpt.
+
 ## The report format
 
 【结论】

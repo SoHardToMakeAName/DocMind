@@ -24,6 +24,13 @@ from retrieval.registry import DocRegistry
 
 SUPPORTED_SUFFIXES = {".md", ".txt", ".pdf"}
 
+RESERVED_NAMES = {"tags.txt"}
+"""主人的 tag 清单文件，不是文档。
+
+⚠️ 它就在 documents 目录下，会被当成 .txt 文档入库 ——
+   实测踩过：注册表里多出一篇叫 "tags.txt" 的"文档"。
+"""
+
 
 @dataclass
 class IngestResult:
@@ -49,7 +56,7 @@ def new_doc_id() -> str:
 
 
 def list_documents(documents_dir: Path) -> list[Path]:
-    """递归列出所有可入库的文件（跳过 README 和隐藏文件）。"""
+    """递归列出所有可入库的文件（跳过 README、隐藏文件、主人的 tags.txt）。"""
     files = []
     for path in sorted(documents_dir.rglob("*")):
         if not path.is_file():
@@ -57,6 +64,8 @@ def list_documents(documents_dir: Path) -> list[Path]:
         if path.suffix.lower() not in SUPPORTED_SUFFIXES:
             continue
         if path.name.startswith(("README", ".")):
+            continue
+        if path.name.lower() in RESERVED_NAMES:
             continue
         files.append(path)
     return files
@@ -192,6 +201,33 @@ def _ingest_one(
         n_parents=len(parents),
         n_children=len(children),
     )
+
+
+def doc_full_text(doc_id: str, documents_dir: Path | None = None) -> str:
+    """取一篇文档的全文（从 parent_store 拼）。
+
+    ⚠️ 用 parent_store 而不是重新解析文件：
+       父块已经切好了，顺序也是对的（p0, p1, p2...），
+       拼起来就是原文（表格可能因为 trim_table 被截断，但摘要不需要表格细节）。
+
+    ⚠️ PDF 的父块可能只覆盖部分内容 —— 因为 MAX_PARENT_SIZE 把长文切了，
+       但每一块都在，所以拼起来是完整的。
+    """
+    documents_dir = Path(documents_dir or config.DOCUMENTS_DIR)
+    doc_dir = config.PARENT_STORE_DIR / doc_id
+    if not doc_dir.exists():
+        return ""
+
+    parts = []
+    for path in sorted(doc_dir.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        content = data.get("page_content", "")
+        if content:
+            parts.append(content)
+    return "\n\n".join(parts)
 
 
 def _write_parents(doc_id: str, parents: list) -> None:

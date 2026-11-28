@@ -119,7 +119,7 @@ def retrieve_local(
     )
     selected = [parent_entries[i] for i in keep]
 
-    # ── ⑤ 回溯父块全文 ──
+    # ── ⑤ 回溯父块全文（按长度决定给全文还是片段）──
     results: list[dict] = []
     for entry in selected:
         payload = entry["payload"]
@@ -127,16 +127,26 @@ def retrieve_local(
         parent = read_parent(parent_id) if parent_id else None
         section_paths = payload.get("section_paths") or []
 
+        snippet = payload.get("text", "")
+        parent_text = parent["text"] if parent else ""
+        is_full = bool(parent_text) and len(parent_text) <= config.PARENT_FULL_CHARS
+
         results.append(
             {
                 "doc_id": payload.get("doc_id"),
                 "doc_title": payload.get("source", ""),
                 "section_path": section_paths[0] if section_paths else "",
                 "page_no": payload.get("page_no"),
-                # text = 父块全文（喂给 LLM 的完整材料）
-                "text": parent["text"] if parent else payload.get("text", ""),
+                # text = 喂给 LLM 的材料
+                #   短父块 → 全文；长父块 → 命中的子块片段
+                #   （长父块要全文的话，LLM 调 read_parent 工具拉）
+                "text": parent_text if is_full else snippet,
+                # text_is_full = True  → text 已经是父块全文
+                # text_is_full = False → text 只是片段，LLM 可按需拉全文
+                "text_is_full": is_full,
+                "parent_char_len": len(parent_text),
                 # snippet = 命中的那个子块（引用的具体依据）
-                "snippet": payload.get("text", ""),
+                "snippet": snippet,
                 "score": entry["score"],
                 "parent_id": parent_id,
                 "parent_size": payload.get("parent_size"),
@@ -201,14 +211,21 @@ def retrieve_by_doc_ids(
         parent_id = payload.get("parent_id")
         parent = read_parent(parent_id) if parent_id else None
         section_paths = payload.get("section_paths") or []
+
+        snippet = payload.get("text", "")
+        parent_text = parent["text"] if parent else ""
+        is_full = bool(parent_text) and len(parent_text) <= config.PARENT_FULL_CHARS
+
         results.append(
             {
                 "doc_id": payload.get("doc_id"),
                 "doc_title": payload.get("source", ""),
                 "section_path": section_paths[0] if section_paths else "",
                 "page_no": payload.get("page_no"),
-                "text": parent["text"] if parent else payload.get("text", ""),
-                "snippet": payload.get("text", ""),
+                "text": parent_text if is_full else snippet,
+                "text_is_full": is_full,
+                "parent_char_len": len(parent_text),
+                "snippet": snippet,
                 "score": entry["score"],
                 "parent_id": parent_id,
                 "parent_size": payload.get("parent_size"),
