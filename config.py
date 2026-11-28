@@ -62,6 +62,35 @@ WEB_MAX_EVIDENCE = 5
 WEB_TIMEOUT = 30
 """单次 Tavily 调用的超时（秒）。"""
 
+# ── 预算控制（本地检索子 agent agent/doc/）──────────────
+DOC_MAX_EVIDENCE = 5
+"""报告【依据】段最多列几条来源。"""
+
+GRAPH_MAX_DOCS = 10
+"""PPR 扩散最多返回几篇文档。"""
+
+GRAPH_MAX_HITS = 5
+"""图搜索在新文档内部最多召回几个父块。"""
+
+PPR_ALPHA = 0.85
+"""PPR 的重启概率。0.85 = PageRank 常用值，保守 —— anchor 质量高，值得信任。"""
+
+# ── 上下文压缩 ──────────────────────────────────────────
+CONTEXT_MAX_TOKENS = 12000
+"""消息 token 估算超过这个数就压缩。
+
+⚠️ DeepSeek 的上下文窗口是 64K，但我们的消息里塞的是【父块全文】
+   （一篇文档能贡献几千 token），实际涨得比纯对话快得多，
+   所以阈值远低于窗口 —— 宁可早压，不要撞墙。
+"""
+
+CONTEXT_KEEP_RECENT = 4
+"""压缩时保留最近几条消息的原文。
+
+⚠️ 不能全压成摘要 —— 最近几轮的措辞、指代、用户刚说的"改成 XX"
+   这些细节会丢。保留原文能保住"当前话题"的精度。
+"""
+
 # ── 文档库（入库源头）───────────────────────────────────
 DATA_DIR = Path(__file__).resolve().parent / "data"
 
@@ -82,6 +111,9 @@ REGISTRY_DB_PATH = Path(
     os.getenv("REGISTRY_DB_PATH", str(DATA_DIR / "registry.sqlite"))
 )
 """文档注册表（图搜索路径的节点表）。"""
+
+GRAPH_DB_PATH = Path(os.getenv("GRAPH_DB_PATH", str(DATA_DIR / "graph.sqlite")))
+"""文档关系图的边表（节点在 registry.sqlite，边在这里）。"""
 
 PARENT_STORE_DIR = Path(os.getenv("PARENT_STORE_DIR", str(DATA_DIR / "parent_store")))
 """父块存储（RAG 路径）。"""

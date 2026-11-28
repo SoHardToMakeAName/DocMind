@@ -31,7 +31,91 @@ for _s in (sys.stdin, sys.stdout, sys.stderr):
         pass
 
 BANNER = """\
-DocMind CLI —— 输入问题开始对话（/state 看状态，/new 换会话，exit 退出）"""
+DocMind CLI —— 输入问题开始对话
+  /state    打印当前状态摘要
+  /new      换一个会话 id（清空上下文）
+  /listdoc  列出所有已入库的文档
+  /deldoc   删除一篇文档（/deldoc <doc_id 或标题>）
+  exit      退出"""
+
+
+def _fmt_docs(docs: list[dict]) -> str:
+    """把文档列表格式化成人能看的表格。"""
+    if not docs:
+        return "   （没有已入库的文档）"
+
+    lines = []
+    for d in docs:
+        tags = ",".join(d.get("tags") or []) or "-"
+        lines.append(
+            f"   {d['doc_id']}  {d['title'][:26]:<28} {d['format']:<4} "
+            f"{d['char_len']:>7}字  父{d['n_parents']:>3}/子{d['n_children']:>4}  "
+            f"度{d['degree']:>2}  tag[{tags}]"
+        )
+    lines.append(f"   共 {len(docs)} 篇")
+    return "\n".join(lines)
+
+
+def _cmd_listdoc() -> None:
+    from retrieval.backend import list_documents
+
+    print("\n📚 已入库文档：")
+    print(_fmt_docs(list_documents()))
+
+
+def _cmd_deldoc(arg: str) -> None:
+    """删除一篇文档。
+
+    ⚠️ 删之前先确认 —— 这是不可逆操作。
+    """
+    from retrieval.backend import delete_document, list_documents
+    from retrieval.registry import DocRegistry
+
+    arg = (arg or "").strip()
+    if not arg:
+        print("   用法：/deldoc <doc_id 或标题>")
+        return
+
+    # doc_id 优先；找不到就按标题找
+    registry = DocRegistry()
+    doc_id = registry.find_by_path(arg) or registry.find_by_title(arg)
+    if not doc_id:
+        candidates = [
+            d for d in list_documents()
+            if arg.lower() in d["title"].lower() or arg.lower() in d["doc_id"].lower()
+        ]
+        if len(candidates) == 1:
+            doc_id = candidates[0]["doc_id"]
+        elif len(candidates) > 1:
+            print(f"   「{arg}」匹配到多篇，请指定 doc_id：")
+            for c in candidates:
+                print(f"      {c['doc_id']}  {c['title']}")
+            return
+        else:
+            print(f"   找不到「{arg}」。用 /listdoc 看现有文档。")
+            return
+
+    row = registry.get(doc_id) or {}
+    title = row.get("title", "?")
+    confirm = input(f"   确认删除「{title}」({doc_id})？输入 y 确认: ").strip().lower()
+    if confirm not in ("y", "yes"):
+        print("   已取消")
+        return
+
+    result = delete_document(doc_id)
+    if result["ok"]:
+        removed = result["removed"]
+        print(
+            f"   ✅ 已删除「{title}」"
+            f"（注册表{'✓' if removed['registry'] else '✗'} "
+            f"父块{'✓' if removed['parent_store'] else '✗'} "
+            f"向量{'✓' if removed['vectors'] else '✗'} "
+            f"边 {removed['edges']} 条）"
+        )
+        if result.get("error"):
+            print(f"   ⚠️ {result['error']}")
+    else:
+        print(f"   ❌ 删除失败：{result.get('error')}")
 
 
 def _last_answer(result: dict) -> str | None:
@@ -95,6 +179,14 @@ def main() -> int:
 
             if user == "/state":
                 _print_state(graph, cfg)
+                continue
+
+            if user == "/listdoc":
+                _cmd_listdoc()
+                continue
+
+            if user.startswith("/deldoc"):
+                _cmd_deldoc(user[len("/deldoc"):].strip())
                 continue
 
             if user == "/new":

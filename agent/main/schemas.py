@@ -38,3 +38,37 @@ class OrchestratorDecision(BaseModel):
             "'clarify'. Empty otherwise."
         ),
     )
+
+
+class DocRouterDecision(BaseModel):
+    """本地检索子 agent 的 router 判断：query 够不够明确。
+
+    ⚠️ 这里用结构化是必要的 —— 程序要【分支】（clear / unclear 走两条完全
+       不同的路）。报告内容本身仍然是散文（见 agent/doc/prompts.py）。
+    """
+
+    clear: bool = Field(
+        description=(
+            "True if the question can be answered by searching the user's files. "
+            "A vague-but-actionable question is still clear — only an unresolved "
+            "reference or information that only the user has makes it unclear. "
+            "False only if the question itself needs the user's input before "
+            "any search is worth doing."
+        ),
+    )
+
+    question: str = Field(
+        default="",
+        description=(
+            "The single question to ask the user, used when clear is False. "
+            "Empty otherwise."
+        ),
+    )
+
+    reason: str = Field(
+        default="",
+        description=(
+            "One sentence explaining the decision. Especially for clear=False, "
+            "say what exactly is missing."
+        ),
+    )

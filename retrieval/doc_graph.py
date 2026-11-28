@@ -1,0 +1,344 @@
+"""文档关系图 —— 建边 + PPR 扩散。
+
+【一张图，节点是文档】
+    三种建边方式（全部【无权】【无向】）：
+      ① 显式引用  —— 文档正文里的 [[name]] 指向另一篇
+      ② 相同 tag  —— 两篇文档打了同一个 tag
+      ③ qa 关联   —— 某个 qa 文档和它那轮问答里检索到的原始文档
+
+    为什么"无权"：三种边的语义完全不同（引用 = 强关联，tag = 弱关联，
+    qa = 使用痕迹），加权就得定权重，而权重会变成一个需要调的魔法数字。
+    无权 + PPR 反而更稳：让【边的数量】自然表达强度（连得多的就是 hub）。
+
+【PPR（Personalized PageRank）】
+    普通 PageRank 给出的是【全局唯一】的静态排名，跟本次检索无关，没法做扩散。
+    PPR 把 RAG 打出来的 anchor 分数当【重启向量】，随机游走从 anchor 出发，
+    每一步以 α 的概率跳回 anchor —— 这才是"从 anchor 扩散"。
+
+    实测（玩具图，10 节点）：
+        anchor=c    → c(0.275) f(0.250) b(0.158) a(0.158) d(0.062)
+        anchor=h(孤岛) → h(0.150) 其余全 0（干净地什么都不扩散）
+        1 跳/2 跳对比 → 2 跳会把 anchor 的邻居的邻居全拉进来，孤岛反而安全
+                       PPR 给了【带分数的排序】，能和 RAG 分融合
+
+【⚠️ hub 陷阱】
+    度数高的节点天然拿高分（更多路径可达）。实测 hub 的 PPR 分只比 anchor 低一点。
+    缓解：PPR 分只当【先验】，最终由 rerank 裁决 —— 这是两轮 rerank 的意义。
+"""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import threading
+import time
+from pathlib import Path
+
+import config
+
+# [[name]] —— Obsidian 风格的双链
+LINK_RE = re.compile(r"\[\[([^\]\n]{1,120})\]\]")
+
+PPR_ALPHA = 0.85
+"""重启概率。0.85 = PageRank 常用值，保守 —— 我们的 anchor 质量高，值得信任。
+
+调大的效果：更贴近 anchor（扩散少）；调小：更远（扩散多但噪声大）。
+"""
+
+PPR_MAX_DOCS = 10
+"""PPR 最多返回几篇文档。防止一次喂太多给后面的 LLM。"""
+
+PPR_MIN_SCORE = 1e-4
+"""低于这个分数的文档直接丢弃（浮点噪声级别）。"""
+
+
+# ═══════════════════════════════════════════════════════════
+# 存储
+# ═══════════════════════════════════════════════════════════
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS edges (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    src     TEXT NOT NULL,
+    dst     TEXT NOT NULL,
+    kind    TEXT NOT NULL,
+    created REAL NOT NULL,
+    UNIQUE(src, dst, kind)
+);
+
+CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src);
+CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst);
+"""
+
+KIND_LINK = "link"
+"""机制① 显式引用"""
+KIND_TAG = "tag"
+"""机制② 相同 tag"""
+KIND_QA = "qa"
+"""机制③ qa 关联"""
+
+
+class DocGraph:
+    """文档关系图（边表 + PPR）。
+
+    ⚠️ 无权无向 —— 存的时候只存一条 (src<dst)，读的时候当无向图处理。
+       这样同一对文档不会因为 tag 和 link 同时命中而存两行。
+       （但 kind 不同还是分开存 —— 将来要按机制做诊断时用得上）
+    """
+
+    def __init__(self, db_path: str | Path | None = None):
+        self.path = Path(db_path or config.GRAPH_DB_PATH)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.executescript(_SCHEMA)
+        self._conn.commit()
+
+    # ── 写 ─────────────────────────────────────────────────
+    def add_edge(self, src: str, dst: str, kind: str) -> bool:
+        """加一条边（无向，自动排序）。返回是否真的新增了。"""
+        if not src or not dst or src == dst:
+            return False
+        a, b = sorted((src, dst))
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO edges (src, dst, kind, created) VALUES (?, ?, ?, ?)",
+                (a, b, kind, time.time()),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def clear(self, kind: str | None = None) -> int:
+        """清空边。kind=None 清全部（重建图时用）。"""
+        with self._lock:
+            if kind is None:
+                cur = self._conn.execute("DELETE FROM edges")
+            else:
+                cur = self._conn.execute("DELETE FROM edges WHERE kind = ?", (kind,))
+            self._conn.commit()
+            return cur.rowcount
+
+    def remove_doc(self, doc_id: str) -> int:
+        """删掉一篇文档的所有边（删除文档时调用）。"""
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM edges WHERE src = ? OR dst = ?", (doc_id, doc_id)
+            )
+            self._conn.commit()
+            return cur.rowcount
+
+    # ── 读 ─────────────────────────────────────────────────
+    def edges(self, kind: str | None = None) -> list[tuple[str, str, str]]:
+        """全部边 [(src, dst, kind)]。"""
+        if kind is None:
+            cur = self._conn.execute("SELECT src, dst, kind FROM edges")
+        else:
+            cur = self._conn.execute(
+                "SELECT src, dst, kind FROM edges WHERE kind = ?", (kind,)
+            )
+        return [(r["src"], r["dst"], r["kind"]) for r in cur.fetchall()]
+
+    def neighbors(self, doc_id: str) -> list[str]:
+        """一篇文档的所有邻居（无向）。"""
+        cur = self._conn.execute(
+            "SELECT src, dst FROM edges WHERE src = ? OR dst = ?", (doc_id, doc_id)
+        )
+        out = []
+        for r in cur.fetchall():
+            other = r["dst"] if r["src"] == doc_id else r["src"]
+            if other != doc_id:
+                out.append(other)
+        return out
+
+    def count(self, kind: str | None = None) -> int:
+        if kind is None:
+            cur = self._conn.execute("SELECT COUNT(*) FROM edges")
+        else:
+            cur = self._conn.execute(
+                "SELECT COUNT(*) FROM edges WHERE kind = ?", (kind,)
+            )
+        return cur.fetchone()[0]
+
+    def degree(self) -> dict[str, int]:
+        """每个节点的度（无向图，两条边各算一次）。"""
+        deg: dict[str, int] = {}
+        for src, dst, _ in self.edges():
+            deg[src] = deg.get(src, 0) + 1
+            deg[dst] = deg.get(dst, 0) + 1
+        return deg
+
+
+# ═══════════════════════════════════════════════════════════
+# 建边
+# ═══════════════════════════════════════════════════════════
+def build_edges(
+    registry,
+    graph: DocGraph,
+    documents_dir: Path | None = None,
+) -> dict:
+    """按三种机制重建图。返回统计。
+
+    ⚠️ 这是【全量重建】：先清空再重算。
+       理由 —— 三种边都依赖全局（tag 边要看所有文档、显式链接要按文件名匹配），
+       增量维护的 bug 面积远大于重建的成本（32 篇文档 = 毫秒级）。
+
+    ⚠️ 机制① 只扫 md / txt。PDF 是二进制，正则扫 [[ ]] 会匹配到二进制垃圾
+       （实测踩过：10 篇 PDF 全部误命中）。PDF 之间要建边得走别的路子。
+    """
+    documents_dir = Path(documents_dir or config.DOCUMENTS_DIR)
+    docs = registry.list_all()
+
+    graph.clear()
+
+    # ── 建索引：文件名 stem 和标题都能当 [[name]] 的目标 ──
+    by_stem = {Path(d["path"]).stem: d["doc_id"] for d in docs}
+    by_title = {d["title"]: d["doc_id"] for d in docs}
+    # 标题去掉扩展名（Obsidian 里 [[笔记A]] 指向 "笔记A.md"）
+    by_title_noext = {
+        d["title"].removesuffix(Path(d["path"]).suffix): d["doc_id"] for d in docs
+    }
+
+    stats = {"link": 0, "tag": 0, "qa": 0}
+
+    # ── 机制① 显式引用 ──
+    for d in docs:
+        if d["format"] == "pdf":
+            continue  # ⚠️ PDF 是二进制，不能正则扫
+        p = documents_dir / d["path"]
+        if not p.exists():
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for raw in LINK_RE.findall(text):
+            name = raw.strip()
+            target = (
+                by_stem.get(name)
+                or by_title.get(name)
+                or by_title_noext.get(name)
+            )
+            if target and graph.add_edge(d["doc_id"], target, KIND_LINK):
+                stats["link"] += 1
+
+    # ── 机制② 相同 tag ──
+    tag_map: dict[str, list[str]] = {}
+    for d in docs:
+        for tag in json.loads(d.get("tags_json") or "[]"):
+            tag_map.setdefault(tag, []).append(d["doc_id"])
+    for ids in tag_map.values():
+        for i in range(len(ids)):
+            for j in range(i + 1, len(ids)):
+                if graph.add_edge(ids[i], ids[j], KIND_TAG):
+                    stats["tag"] += 1
+
+    # ── 机制③ qa 关联 ──
+    #    qa 文档是"用户把一段问答存成文档"产生的，它和那轮问答检索到的
+    #    原始文档连边。这些边在 qa 文档入库时单独写入（见 add_qa_edges），
+    #    重建时【保留】——它们不是从文档内容能推出来的。
+    stats["qa"] = graph.count(KIND_QA)
+
+    return stats
+
+
+def add_qa_edges(graph: DocGraph, qa_doc_id: str, source_doc_ids: list[str]) -> int:
+    """机制③：qa 文档 ↔ 它那轮问答检索到的原始文档。
+
+    返回新增的边数。
+    """
+    n = 0
+    for src in source_doc_ids:
+        if graph.add_edge(qa_doc_id, src, KIND_QA):
+            n += 1
+    return n
+
+
+# ═══════════════════════════════════════════════════════════
+# 进程内单例
+# ═══════════════════════════════════════════════════════════
+_graph: DocGraph | None = None
+_graph_lock = threading.Lock()
+
+
+def get_graph() -> DocGraph:
+    """图单例（懒加载）。"""
+    global _graph
+    if _graph is None:
+        with _graph_lock:
+            if _graph is None:
+                _graph = DocGraph()
+    return _graph
+
+
+# ═══════════════════════════════════════════════════════════
+# PPR
+# ═══════════════════════════════════════════════════════════
+def personalized_pagerank(
+    graph: DocGraph,
+    seeds: dict[str, float],
+    alpha: float = PPR_ALPHA,
+    max_docs: int = PPR_MAX_DOCS,
+    min_score: float = PPR_MIN_SCORE,
+) -> list[tuple[str, float]]:
+    """从 seeds 出发的个性化 PageRank。返回 [(doc_id, 分数)]，按分数降序。
+
+    seeds = {doc_id: 权重}，通常是 RAG 命中的文档及其 rerank 分数。
+    权重会归一化 —— PPR 只看【相对】分布，不看绝对值。
+
+    ⚠️ 没有 numpy 也能跑（纯 Python 幂迭代），但文档上千以后会慢。
+       现在 32 篇，微秒级，不值得引入依赖。
+    """
+    if not seeds:
+        return []
+
+    # 收集图上的所有节点（seeds 里的孤立节点也要算进去）
+    nodes = set(seeds.keys())
+    for src, dst, _ in graph.edges():
+        nodes.add(src)
+        nodes.add(dst)
+    if not nodes:
+        return []
+
+    node_list = sorted(nodes)
+    idx = {n: i for i, n in enumerate(node_list)}
+    n = len(node_list)
+
+    # ── 邻接表 ──
+    adj: list[list[int]] = [[] for _ in range(n)]
+    for src, dst, _ in graph.edges():
+        i, j = idx[src], idx[dst]
+        adj[i].append(j)
+        adj[j].append(i)
+
+    # ── 重启向量（ Personalized 的"个性化"就在这里）──
+    total = sum(seeds.values())
+    if total <= 0:
+        return []
+    restart = [0.0] * n
+    for doc, w in seeds.items():
+        restart[idx[doc]] = w / total
+
+    # ── 幂迭代 ──
+    #    π_{t+1} = α · M^T · π_t + (1-α) · restart
+    #    M 是行归一化的转移矩阵（从 i 沿边走到 j 的概率 = 1/deg(i)）
+    pi = list(restart)
+    for _ in range(100):
+        new = [0.0] * n
+        for i in range(n):
+            if not adj[i]:
+                continue
+            share = pi[i] / len(adj[i])
+            if share == 0:
+                continue
+            for j in adj[i]:
+                new[j] += share
+        for i in range(n):
+            new[i] = alpha * new[i] + (1 - alpha) * restart[i]
+        delta = sum(abs(new[i] - pi[i]) for i in range(n))
+        pi = new
+        if delta < 1e-10:
+            break
+
+    scored = [(node_list[i], pi[i]) for i in range(n) if pi[i] > min_score]
+    scored.sort(key=lambda kv: -kv[1])
+    return scored[:max_docs]

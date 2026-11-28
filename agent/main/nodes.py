@@ -21,11 +21,11 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import interrupt
 
+import config
 from agent.main.prompts import CONTEXT_BLOCK_TEMPLATE, MODEL_PROMPT, ORCHESTRATOR_PROMPT
 from agent.main.schemas import OrchestratorDecision
 from agent.main.state import RESET, RESET_FLAG, DocMindState
 from evolution.signals import get_store, new_turn_id, record
-from retrieval.backend import retrieve_local
 
 
 # ═══════════════════════════════════════════════════════════
@@ -63,6 +63,66 @@ def prepare_turn(state: DocMindState, config: RunnableConfig) -> dict:
             "sources": [RESET_FLAG],
         }
     return {}
+
+
+# ═══════════════════════════════════════════════════════════
+# compress —— 上下文太长时压成摘要
+# ═══════════════════════════════════════════════════════════
+def compress(state: DocMindState, llm: Any) -> dict:
+    """对话太长 → 老消息压成摘要，最近几条保留原文。
+
+    照 claude-code-main 的 compact 做法：
+      1. 估算 token 数
+      2. 超阈值 → LLM 写结构化摘要
+      3. 摘要替换老消息，最近 N 条保留原文
+      4. 摘要以一条 HumanMessage 注入
+
+    ⚠️ 放在 prepare_turn 【之后】：
+       prepare_turn 靠"最后一条是 HumanMessage"判断新一轮，
+       先压会打乱这个判断（摘要本身也是 HumanMessage）。
+
+    ⚠️ 压不动就不压 —— 压缩是优化手段，不该把对话搞坏。
+    """
+    from langchain_core.messages import RemoveMessage
+    from langgraph.graph.message import REMOVE_ALL_MESSAGES
+
+    from agent.main.compress import compress_messages, should_compress
+
+    messages = list(state.get("messages", []))
+    summary = state.get("context_summary", "") or ""
+
+    if not should_compress(
+        messages,
+        summary,
+        max_tokens=config.CONTEXT_MAX_TOKENS,
+        keep_recent=config.CONTEXT_KEEP_RECENT,
+    ):
+        return {}
+
+    new_messages, new_summary = compress_messages(
+        messages,
+        llm,
+        keep_recent=config.CONTEXT_KEEP_RECENT,
+        previous_summary=summary,
+    )
+
+    if new_summary == summary:
+        return {}  # 压失败 → 保持原样
+
+    record(
+        state.get("turn_id", ""),
+        "main",
+        "compress",
+        before=len(messages),
+        after=len(new_messages),
+        summary_chars=len(new_summary),
+    )
+
+    return {
+        # 先删光，再放摘要 + 保留的原文
+        "messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), *new_messages],
+        "context_summary": new_summary,
+    }
 
 
 # ═══════════════════════════════════════════════════════════
@@ -122,17 +182,36 @@ def orchestrator(state: DocMindState, llm: Any) -> dict:
 # ═══════════════════════════════════════════════════════════
 # search_document —— 本地文档检索
 # ═══════════════════════════════════════════════════════════
-def search_document(state: DocMindState) -> dict:
-    """在用户上传的本地文档中检索。
+def search_document(state: DocMindState, doc_graph: Any) -> dict:
+    """调用本地检索子 agent（agent/doc/）。
 
-    返回：retrieved（追加） / sources（追加） / search_count（+1）
+    父 agent 只做三件事：
+      1. 给出【自包含】的 query（指代已消解过，子 agent 不需要看对话）
+      2. 接收它的报告，塞进 state 的 results / sources
+      3. 记录信号
 
-    ⚠️ search_count 的 reducer 是 operator.add，所以这里返回【增量】1。
+    为什么用【命令式调用】而不是把子图挂成主图的节点：
+      · 子 agent 的内部消息不会污染父的 messages
+        （子图的消息通道叫 msgs，和父的 messages 不同名 → 不共享）
+      · source 的 S 号由父节点算好 offset 传进去，两边编号必然对得上
+      · 父的 state schema 不用被子 agent 的内部字段污染
+
+    返回结构与 search_web 完全一致 —— 下游（orchestrator / model）不用区分来源类型。
     """
     query = state.get("search_query", "")
-    hits = retrieve_local(query)
+    offset = len(state.get("sources", []))
 
-    text, sources = _build_sources(hits, kind="document", state=state)
+    out = doc_graph.invoke(
+        {
+            "query": query,
+            "source_offset": offset,
+            "turn_id": state.get("turn_id", ""),
+        }
+    )
+
+    report = out.get("report", "")
+    sources = out.get("doc_sources", [])
+    hits = list(out.get("hits", [])) + list(out.get("graph_hits", []))
 
     record(
         state.get("turn_id", ""),
@@ -141,7 +220,9 @@ def search_document(state: DocMindState) -> dict:
         source="document",
         query=query,
         hits=len(hits),
-        best_score=max((h.get("score") or 0.0 for h in hits), default=0.0),
+        sources=len(sources),
+        graph_hits=len(out.get("graph_hits", [])),
+        clear=out.get("query_clear", True),
     )
 
     return {
@@ -149,9 +230,8 @@ def search_document(state: DocMindState) -> dict:
             {
                 "kind": "document",
                 "query": query,
-                "text": text,
-                # 最高分给 orchestrator 看，它要靠这个判断"本地结果够不够，
-                # 不够就升级去联网搜"
+                # text = 子 agent 的三段式报告（结论/依据/缺口）
+                "text": report,
                 "best_score": max((h.get("score") or 0.0 for h in hits), default=0.0),
                 "hit_count": len(hits),
             }

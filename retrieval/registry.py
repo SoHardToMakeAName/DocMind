@@ -101,6 +101,13 @@ class DocRegistry:
         ).fetchone()
         return row[0] if row else None
 
+    def find_by_title(self, title: str) -> str | None:
+        """按标题找 doc_id（/deldoc 用标题删除时用）。"""
+        row = self._conn.execute(
+            "SELECT doc_id FROM documents WHERE title = ? LIMIT 1", (title,)
+        ).fetchone()
+        return row[0] if row else None
+
     def get(self, doc_id: str) -> dict | None:
         cur = self._conn.execute(
             "SELECT * FROM documents WHERE doc_id=?", (doc_id,)

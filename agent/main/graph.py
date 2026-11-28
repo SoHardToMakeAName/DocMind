@@ -23,8 +23,10 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 
 import config
+from agent.doc.graph import build_doc_graph
 from agent.main.edges import route_after_orchestrator
 from agent.main.nodes import (
+    compress,
     human_feedback,
     model,
     orchestrator,
@@ -75,19 +77,31 @@ def build_graph(checkpointer=None):
         max_evidence=config.WEB_MAX_EVIDENCE,
     )
 
+    # 子 agent：本地文档检索（父子同构，和 web 一样是命令式调用）
+    doc_graph = build_doc_graph(
+        llm=llm,
+        max_evidence=config.DOC_MAX_EVIDENCE,
+        graph_max_docs=config.GRAPH_MAX_DOCS,
+        graph_max_hits=config.GRAPH_MAX_HITS,
+    )
+
     g = StateGraph(DocMindState)
 
     # ── 节点 ──
     g.add_node("prepare_turn", prepare_turn)
+    g.add_node("compress", partial(compress, llm=llm))
     g.add_node("orchestrator", partial(orchestrator, llm=llm))
-    g.add_node("search_document", search_document)
+    g.add_node("search_document", partial(search_document, doc_graph=doc_graph))
     g.add_node("search_web", partial(search_web, web_graph=web_graph))
     g.add_node("human_feedback", human_feedback)
     g.add_node("model", partial(model, llm=llm))
 
     # ── 边 ──
     g.add_edge(START, "prepare_turn")
-    g.add_edge("prepare_turn", "orchestrator")
+    # ⚠️ compress 在 prepare_turn 之后 —— prepare_turn 靠"最后一条是
+    #    HumanMessage"判断新一轮，先压会打乱这个判断
+    g.add_edge("prepare_turn", "compress")
+    g.add_edge("compress", "orchestrator")
 
     g.add_conditional_edges(
         "orchestrator",

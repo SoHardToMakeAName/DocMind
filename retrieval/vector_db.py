@@ -236,6 +236,71 @@ class VectorStore:
         except Exception:  # noqa: BLE001
             return 0
 
+    # ── 按 doc_id 取子块（图搜索用）──────────────────────
+    def search_by_doc_ids(
+        self,
+        query: str,
+        doc_ids: list[str],
+        limit: int = 20,
+    ) -> list[dict]:
+        """在【指定的文档】内部检索子块。
+
+        图搜索的用途：PPR 扩散到一篇新文档后，要从那篇文档里取内容。
+        这时不能再全库召回（会把原文档又召回来），必须限定 doc_id。
+
+        ⚠️ 只走 dense 路 —— 限定在少数文档里时，字面匹配（BM42）的信号
+           太弱，而 dense 的语义信号正是我们要的。
+        """
+        from qdrant_client.models import FieldCondition, Filter, MatchAny
+
+        if not doc_ids:
+            return []
+
+        query_filter = Filter(
+            must=[
+                FieldCondition(
+                    key="doc_id",
+                    match=MatchAny(any=list(doc_ids)),
+                )
+            ]
+        )
+
+        points = self._client.query_points(
+            collection_name=self.collection,
+            query=self.embedder.embed_query(query),
+            using="",
+            query_filter=query_filter,
+            limit=limit,
+            with_payload=True,
+        ).points
+
+        return [
+            {"id": p.id, "score": p.score, "payload": p.payload}
+            for p in points
+        ]
+
+    def delete_by_doc_id(self, doc_id: str) -> int:
+        """删掉一篇文档的全部子块（删除文档时调用）。返回删掉的条数。"""
+        from qdrant_client.models import FieldCondition, Filter, FilterSelector, MatchValue
+
+        try:
+            self._client.delete(
+                collection_name=self.collection,
+                points_selector=FilterSelector(
+                    filter=Filter(
+                        must=[
+                            FieldCondition(
+                                key="doc_id",
+                                match=MatchValue(value=doc_id),
+                            )
+                        ]
+                    )
+                ),
+            )
+            return 1
+        except Exception:  # noqa: BLE001 —— 删不干净不该让整个删除流程崩
+            return 0
+
     def close(self) -> None:
         """显式关闭（嵌入式 Qdrant 会锁文件，不关的话解释器退出时会报 portalocker 错）。"""
         try:

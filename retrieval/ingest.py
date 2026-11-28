@@ -69,10 +69,15 @@ def ingest_directory(
     store=None,
     force: bool = False,
     verbose: bool = True,
+    build_graph: bool = True,
 ) -> list[IngestResult]:
     """把目录里**还没入库**的文档入库。
 
     force=True 时无视注册表，全部重新处理（改了切分参数后重建索引时用）。
+
+    build_graph=True 时最后【重建文档关系图】——
+    三种边都依赖全局（tag 边要看所有文档、显式链接要按文件名匹配），
+    增量维护的 bug 面积远大于重建的成本。
     """
     documents_dir = Path(documents_dir or config.DOCUMENTS_DIR)
     registry = registry or DocRegistry()
@@ -96,6 +101,22 @@ def ingest_directory(
                     f"✓ {result.n_sections}节 → {result.n_parents}父 → {result.n_children}子"
                 )
             print(f"  [{i:>2}/{len(files)}] {path.name[:44]:<46} {status}")
+
+    # ── 重建图 ──
+    #    ⚠️ 放在最后 —— 建边要读注册表和文件，得等文档都入库完
+    if build_graph:
+        try:
+            from retrieval.doc_graph import build_edges, get_graph
+
+            stats = build_edges(registry, get_graph(), documents_dir)
+            if verbose:
+                print(
+                    f"  图：显式引用 {stats['link']} · 相同tag {stats['tag']} · "
+                    f"qa关联 {stats['qa']}"
+                )
+        except Exception as exc:  # noqa: BLE001 —— 建边失败不该让入库失败
+            if verbose:
+                print(f"  ⚠️ 建边失败：{exc}")
 
     return results
 

@@ -1,0 +1,295 @@
+"""本地检索子 agent 的节点。
+
+四个节点：
+  router       LLM 判断 query 够不够明确（不明确 → 直接收工）
+  rag_search   程序：混合召回 + rerank + 断层 + 父块回溯
+  graph_search 程序：PPR 扩散到相关文档，再从那几篇里检索
+  answer       LLM 判断够不够 + 写三段式报告
+
+和 agent/web/ 同构：LLM 决策 → 程序执行。
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from langchain_core.messages import HumanMessage, SystemMessage
+
+from agent.doc.prompts import ANSWER_PROMPT, ROUTER_PROMPT
+from agent.doc.state import DocState
+from evolution.signals import record
+from retrieval.backend import read_parent, retrieve_by_doc_ids, retrieve_local
+from retrieval.doc_graph import personalized_pagerank
+
+
+# ═══════════════════════════════════════════════════════════
+# router —— 唯一的入口判断
+# ═══════════════════════════════════════════════════════════
+def router(state: DocState, llm: Any) -> dict:
+    """判断 query 是否够明确。
+
+    ⚠️ 只有【程序要分支】的地方才用结构化 —— 这里正是那种地方
+       （clear / unclear 要走两条完全不同的路）。
+    """
+    from agent.main.schemas import DocRouterDecision
+
+    decision: DocRouterDecision = llm.with_structured_output(
+        DocRouterDecision, method="function_calling"
+    ).invoke(
+        [
+            SystemMessage(content=ROUTER_PROMPT),
+            HumanMessage(content=state.get("query", "")),
+        ]
+    )
+
+    record(
+        state.get("turn_id", ""),
+        "doc",
+        "route",
+        clear=decision.clear,
+        question=decision.question,
+        reason=decision.reason,
+    )
+
+    return {
+        "query_clear": decision.clear,
+        "clarify_question": decision.question,
+    }
+
+
+# ═══════════════════════════════════════════════════════════
+# rag_search —— 常规向量检索
+# ═══════════════════════════════════════════════════════════
+def rag_search(state: DocState) -> dict:
+    """混合召回 → rerank → 断层 → 父块回溯。
+
+    返回 hits + 编好号的 sources。
+    """
+    query = state.get("query", "")
+    source_offset = state.get("source_offset", 0)
+    hits = retrieve_local(query)
+
+    sources: list[dict] = []
+    for i, hit in enumerate(hits):
+        sources.append(
+            {
+                "source_id": f"S{source_offset + i + 1}",
+                "kind": "document",
+                "doc_title": hit.get("doc_title", ""),
+                "section_path": hit.get("section_path", ""),
+                "page_no": hit.get("page_no"),
+                "snippet": hit.get("snippet", ""),
+                "score": hit.get("score"),
+            }
+        )
+
+    record(
+        state.get("turn_id", ""),
+        "doc",
+        "rag_search",
+        query=query,
+        hits=len(hits),
+        best_score=max((h.get("score") or 0.0 for h in hits), default=0.0),
+    )
+
+    return {"hits": hits, "doc_sources": sources}
+
+
+# ═══════════════════════════════════════════════════════════
+# graph_search —— PPR 扩散
+# ═══════════════════════════════════════════════════════════
+def graph_search(
+    state: DocState,
+    max_docs: int = 10,
+    max_hits: int = 5,
+) -> dict:
+    """用 RAG 命中的文档当 anchor，在文档关系图上做 PPR 扩散。
+
+    流程：
+      1. RAG 命中的 doc_id → anchor（权重 = 该 doc 的最高 rerank 分）
+      2. PPR 扩散 → 找出相关的其他文档
+      3. 在这些文档【内部】再检索一次（限定 doc_id）→ rerank → 父块回溯
+
+    ⚠️ 第 3 步不能省：PPR 只告诉你"哪些文档相关"，
+       不告诉你"哪一段相关" —— 还得进那篇文档里检索。
+
+    ⚠️ 图上没边（孤岛）时，PPR 只返回 anchor 自己 → 这一步等于空转。
+       这不是 bug，是图的真实状态（实测 88% 孤岛率）。
+    """
+    hits = state.get("hits", [])
+    source_offset = state.get("source_offset", 0)
+    existing_offset = source_offset + len(state.get("doc_sources", []))
+
+    # ── 1. anchor = RAG 命中的文档 ──
+    #    同一篇文档可能有多个父块命中 → 取最高分当权重
+    seeds: dict[str, float] = {}
+    for hit in hits:
+        doc_id = hit.get("doc_id")
+        if not doc_id:
+            continue
+        score = hit.get("score") or 0.0
+        if score > seeds.get(doc_id, 0.0):
+            seeds[doc_id] = score
+
+    if not seeds:
+        record(
+            state.get("turn_id", ""),
+            "doc",
+            "graph_search",
+            anchors=0,
+            docs=0,
+            hits=0,
+            note="no anchors",
+        )
+        return {"graph_hits": []}
+
+    # ── 2. PPR 扩散 ──
+    try:
+        from retrieval.doc_graph import get_graph
+
+        graph = get_graph()
+        ranked = personalized_pagerank(graph, seeds, max_docs=max_docs)
+    except Exception:  # noqa: BLE001 —— 图坏了不该让整个检索失败
+        record(
+            state.get("turn_id", ""),
+            "doc",
+            "graph_search",
+            anchors=len(seeds),
+            docs=0,
+            hits=0,
+            note="graph unavailable",
+        )
+        return {"graph_hits": []}
+
+    # 只保留【没被 RAG 直接命中】的文档 —— 已经读过的重复一遍没意义
+    anchor_ids = set(seeds.keys())
+    new_docs = [doc_id for doc_id, _ in ranked if doc_id not in anchor_ids]
+    if not new_docs:
+        record(
+            state.get("turn_id", ""),
+            "doc",
+            "graph_search",
+            anchors=len(seeds),
+            docs=0,
+            hits=0,
+            note="no new docs",
+        )
+        return {"graph_hits": []}
+
+    # ── 3. 在新文档内部检索 ──
+    graph_hits = retrieve_by_doc_ids(
+        state.get("query", ""),
+        new_docs,
+        max_hits=max_hits,
+    )
+
+    sources: list[dict] = []
+    for i, hit in enumerate(graph_hits):
+        sources.append(
+            {
+                "source_id": f"S{existing_offset + i + 1}",
+                "kind": "document",
+                "doc_title": hit.get("doc_title", ""),
+                "section_path": hit.get("section_path", ""),
+                "page_no": hit.get("page_no"),
+                "snippet": hit.get("snippet", ""),
+                "score": hit.get("score"),
+            }
+        )
+
+    record(
+        state.get("turn_id", ""),
+        "doc",
+        "graph_search",
+        anchors=len(seeds),
+        docs=len(new_docs),
+        hits=len(graph_hits),
+        top_docs=new_docs[:3],
+    )
+
+    return {
+        "graph_hits": graph_hits,
+        "doc_sources": state.get("doc_sources", []) + sources,
+    }
+
+
+# ═══════════════════════════════════════════════════════════
+# answer —— 判断够不够 + 写报告
+# ═══════════════════════════════════════════════════════════
+def answer(state: DocState, llm: Any, max_evidence: int = 5) -> dict:
+    """根据检索到的材料写三段式报告。
+
+    ⚠️ query 不明确时（router 判 false），这里【不检索、不作答】，
+       只写一份"需要向用户澄清"的报告 —— 父 agent 读到【缺口】段
+       就会去追问用户。
+    """
+    query = state.get("query", "")
+
+    # ── 分支一：query 不够明确 ──
+    if not state.get("query_clear", True):
+        question = state.get("clarify_question", "") or (
+            "这个问题还需要更明确的指向才能检索，请补充具体是哪份文档、哪个主题。"
+        )
+        report = (
+            "【结论】\n"
+            "这个问题目前还不足以在本地文档里检索："
+            f"{question}\n\n"
+            "【依据】\n无\n\n"
+            "【缺口】\n"
+            f"需要向用户确认：{question}"
+        )
+        record(
+            state.get("turn_id", ""),
+            "doc",
+            "answer",
+            clear=False,
+            question=question,
+        )
+        return {"report": report}
+
+    # ── 分支二：正常作答 ──
+    context = _format_context(state)
+
+    ai_msg = llm.invoke(
+        [
+            SystemMessage(content=ANSWER_PROMPT.format(max_evidence=max_evidence)),
+            HumanMessage(content=f"问题：{query}\n\n检索到的材料：\n\n{context}"),
+        ]
+    )
+
+    report = ai_msg.content if isinstance(ai_msg.content, str) else str(ai_msg.content)
+
+    record(
+        state.get("turn_id", ""),
+        "doc",
+        "answer",
+        clear=True,
+        hits=len(state.get("hits", [])) + len(state.get("graph_hits", [])),
+        sources=len(state.get("doc_sources", [])),
+    )
+
+    return {"report": report}
+
+
+# ═══════════════════════════════════════════════════════════
+# 内部工具函数
+# ═══════════════════════════════════════════════════════════
+def _format_context(state: DocState) -> str:
+    """把父块材料整理成给模型看的文本（带 S 号）。"""
+    sources = state.get("doc_sources", [])
+    hits = list(state.get("hits", [])) + list(state.get("graph_hits", []))
+
+    if not sources or not hits:
+        return "(no material retrieved)"
+
+    chunks = []
+    for i, hit in enumerate(hits):
+        if i >= len(sources):
+            break
+        src = sources[i]
+        header = f"--- {src.get('source_id')} --- {src.get('doc_title', '')}"
+        path = src.get("section_path", "")
+        if path:
+            header += f" > {path}"
+        chunks.append(f"{header}\n{hit.get('text', '')}")
+
+    return "\n\n".join(chunks)
