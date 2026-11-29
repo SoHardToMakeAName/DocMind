@@ -121,7 +121,7 @@ def ingest_directory(
             #    所以没加载向量模型时建不了 —— 只建显式链接边。
             semantic = store is not None
             stats = build_edges(
-                registry, get_graph(), documents_dir, semantic=semantic
+                registry, get_graph(), documents_dir, semantic=semantic, store=store
             )
             if verbose:
                 print(
@@ -180,11 +180,28 @@ def _ingest_one(
 
     doc_id = existing or new_doc_id()
 
+    # ⚠️ tag 的来源有两个：文件 frontmatter（自动）和 tags.txt（主人手工打）。
+    #    重新入库时 frontmatter 可能没有 tag —— 这时候要【保住手工打的 tag】，
+    #    否则 force 重建一次索引，主人辛辛苦苦打的 tag 全没了（实测踩过）。
+    file_tags = list(parsed.frontmatter.get("tags") or [])
+    if file_tags:
+        tags = file_tags
+    elif existing:
+        row = registry.get(existing) or {}
+        tags = json.loads(row.get("tags_json") or "[]")
+    else:
+        tags = []
+
     parents, children = chunker.create_chunks(parsed, doc_id)
 
     _write_parents(doc_id, parents)
-    if store is not None and children:
-        store.upsert_children(children)
+    if store is not None:
+        # ⚠️ 重新切分时子块数量会变（这次 2914 → 2813）——
+        #    旧向量必须先清掉，否则上一轮多出来的子块变成"幽灵块"留在索引里，
+        #    检索时会被召回，但父块里根本没有对应内容。
+        store.delete_by_doc_id(doc_id)
+        if children:
+            store.upsert_children(children)
 
     registry.upsert(
         doc_id=doc_id,
@@ -192,7 +209,7 @@ def _ingest_one(
         title=parsed.title,
         fmt=parsed.fmt,
         char_len=parsed.char_len,
-        tags=list(parsed.frontmatter.get("tags") or []),
+        tags=list(tags),
         summary=parsed.frontmatter.get("summary"),
         n_parents=len(parents),
         n_children=len(children),

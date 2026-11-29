@@ -65,6 +65,78 @@ class ChildChunk:
 
 
 # ═══════════════════════════════════════════════════════════
+# 标题保护
+# ═══════════════════════════════════════════════════════════
+HEADING_RE = re.compile(r"^#{1,6}\s+\S.*$")
+"""markdown 标题行。"""
+
+
+def is_heading_only(text: str) -> bool:
+    """这个块是不是只有一个标题（没有正文）。"""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    # 去掉所有空行后，必须只剩一行，且那行是标题
+    lines = [ln for ln in stripped.split("\n") if ln.strip()]
+    return len(lines) == 1 and bool(HEADING_RE.match(lines[0].strip()))
+
+
+def merge_heading_only(pieces: list[str]) -> list[str]:
+    """把「只有标题」的块合并进相邻的块。
+
+    【为什么需要】
+        RecursiveCharacterTextSplitter 的分隔符是 ["\\n\\n", "\\n", " ", ""]，
+        而 markdown 的标准格式是标题后空一行：
+            '## **5. Conclusion**\\n\\nWe have presented SeedVR...'
+        → 它会优先在 "\\n\\n" 处切开 → **标题单独成一个块**，正文进下一块。
+
+        ⚠️ 【为什么不能靠"预处理时把 \\n\\n 改成 \\n"解决】
+        切分器找不到 "\\n\\n" 之后会退到 "\\n" —— 照样从标题后切开。
+        md 的 section 里标题后是**单换行**（'### 小节 2  \\n这是第 2 个...'），
+        这种情况根本不是 "\\n\\n" 造成的。
+        所以必须在【切完之后】处理。
+
+        实测后果（2914 个 chunk）：
+            · 101 个纯标题块（pdf 88 + md 13）
+            · 它们在 rerank 里分数虚高（'## 5 Experiments' 对 tag=测试 得 0.3498，
+              比真正的测试文档还高）→ 污染语义建边
+            · 语义上，标题和它的正文本来就是一个单元，不该拆开
+
+    【合并规则】
+        · 标题块后面还有块 → 合并到【下一个】块的前面（标题在上）
+        · 标题块是最后一个 → 合并到【上一个】块的后面
+
+    ⚠️ 合并后可能略微超过 chunk_size（多了一个标题的长度）——
+       这是可接受的：标题本来就该跟着正文。
+    """
+    if not pieces:
+        return pieces
+
+    out: list[str] = []
+    i = 0
+    n = len(pieces)
+    while i < n:
+        piece = pieces[i]
+        if is_heading_only(piece):
+            if i + 1 < n:
+                # 合并到下一个块
+                out.append(piece.rstrip() + "\n\n" + pieces[i + 1].lstrip())
+                i += 2
+                continue
+            # 最后一个标题块 → 合并到上一个（out 的最后一个）
+            if out:
+                out[-1] = out[-1].rstrip() + "\n\n" + piece.lstrip()
+            else:
+                out.append(piece)
+            i += 1
+            continue
+        out.append(piece)
+        i += 1
+
+    return out
+
+
+# ═══════════════════════════════════════════════════════════
 # 表格识别
 # ═══════════════════════════════════════════════════════════
 def _is_table_row(line: str) -> bool:
@@ -101,10 +173,26 @@ def segment_by_tables(text: str) -> list[tuple[str, str]]:
             while j < len(lines) and _is_table_row(lines[j]):
                 j += 1
             if j - i >= 2:  # ≥2 行才算表格
+                # ⚠️ 标题紧贴表格 → 标题【归表格】
+                #    markdown 的标准写法就是「标题 + 空行 + 表格」，
+                #    标题自己会变成一个孤零零的块（正文被表格吃掉了）。
+                #    语义上标题就是这张表的标题，必须跟表在一起。
+                heading = None
+                k = len(buf) - 1
+                while k >= 0 and not buf[k].strip():
+                    k -= 1
+                if k >= 0 and HEADING_RE.match(buf[k].strip()):
+                    heading = buf[k].strip()
+                    buf = buf[:k]
+                    while buf and not buf[-1].strip():
+                        buf.pop()
                 if buf:
                     segments.append(("text", "".join(buf)))
                     buf = []
-                segments.append(("table", "".join(lines[i:j])))
+                table_text = "".join(lines[i:j])
+                if heading:
+                    table_text = heading + "\n\n" + table_text
+                segments.append(("table", table_text))
                 i = j
                 continue
 
@@ -120,13 +208,27 @@ def trim_table(table_text: str, budget: int) -> str:
     """超大表格：只留表头 + 分隔行 + 前 N 行数据（填满 budget 为止）。
 
     丢弃的不是数据 —— 父块里存的是完整表格，LLM 从父块能看到全部。
+
+    ⚠️ 表格前面如果有一行【标题】（例："## 大表格（60 行…）"），
+       它也要留在表头里 —— 否则标题会被切成一个孤零零的块，
+       而表格块自己又没有标题（语义上"这张表是什么"就丢了）。
     """
     lines = table_text.rstrip("\n").split("\n")
     if len(lines) <= 2:
         return table_text
 
-    header = lines[:2]
-    rest = lines[2:]
+    # ── 找第一行表格行；它前面的都是"表头说明"（通常是标题）──
+    body_start = None
+    for i, line in enumerate(lines):
+        if _is_table_row(line):
+            body_start = i
+            break
+    if body_start is None:
+        return table_text
+
+    prefix = [ln for ln in lines[:body_start] if ln.strip()]
+    header = prefix + lines[body_start : body_start + 2]
+    rest = lines[body_start + 2 :]
     kept: list[str] = []
     size = sum(len(x) + 1 for x in header)
 
@@ -376,41 +478,65 @@ class DocumentChunker:
             # 改动 ③：表格整体成子块，不被拦腰斩断
             index = 0
             parent_children: list[ChildChunk] = []
+            pending_heading = ""
+            """暂存的「只有标题」的段落。
+
+            ⚠️ 什么时候会有？markdown 里写了标题但正文是表格：
+                 ## 大表格
+                 | a | b |
+            切分后标题和表格是两个 segment，标题那个 segment 整段只有标题
+            → 它自己成一个块（孤块）。这里先把它扣下来，
+              挂到【下一个】块（表格）的前面。
+            """
+
+            def _emit(text: str, is_table: bool) -> None:
+                nonlocal index
+                parent_children.append(
+                    ChildChunk(
+                        child_id=f"{parent_id}_c{index}",
+                        parent_id=parent_id,
+                        doc_id=doc_id,
+                        source=source_name,
+                        text=text,
+                        index=index,
+                        section_paths=list(parent.metadata.get("section_paths", [])),
+                        is_table=is_table,
+                    )
+                )
+                index += 1
+
             for kind, segment in segments:
                 if kind == "table":
                     text = trim_table(segment, self.child_chunk_size)
-                    parent_children.append(
-                        ChildChunk(
-                            child_id=f"{parent_id}_c{index}",
-                            parent_id=parent_id,
-                            doc_id=doc_id,
-                            source=source_name,
-                            text=text,
-                            index=index,
-                            section_paths=list(parent.metadata.get("section_paths", [])),
-                            is_table=True,
-                        )
-                    )
-                    index += 1
+                    if pending_heading:
+                        text = pending_heading + "\n\n" + text
+                        pending_heading = ""
+                    _emit(text, True)
                 else:
                     if not segment.strip():
                         continue
-                    for piece in self.__child_splitter.split_text(segment):
-                        if not piece.strip():
+                    # ⚠️ 标题保护：切完后把「只有标题」的块合并进相邻块
+                    #    （切分器会在标题后断开 —— 见 merge_heading_only 的说明）
+                    pieces = [
+                        p
+                        for p in self.__child_splitter.split_text(segment)
+                        if p.strip()
+                    ]
+                    for piece in merge_heading_only(pieces):
+                        if is_heading_only(piece):
+                            # 整段只有标题 → 扣下来，挂到下一块
+                            pending_heading = piece.strip()
                             continue
-                        parent_children.append(
-                            ChildChunk(
-                                child_id=f"{parent_id}_c{index}",
-                                parent_id=parent_id,
-                                doc_id=doc_id,
-                                source=source_name,
-                                text=piece,
-                                index=index,
-                                section_paths=list(parent.metadata.get("section_paths", [])),
-                                is_table=False,
-                            )
-                        )
-                        index += 1
+                        if pending_heading:
+                            piece = pending_heading + "\n\n" + piece.lstrip()
+                            pending_heading = ""
+                        _emit(piece, False)
+
+            # 父块结尾还剩一个标题 → 挂到最后一块的后面
+            if pending_heading and parent_children:
+                parent_children[-1].text = (
+                    parent_children[-1].text.rstrip() + "\n\n" + pending_heading
+                )
 
             # 每个子块都记下"父块共有几个子块" → LLM 判断自己拿到的是不是片段
             for child in parent_children:

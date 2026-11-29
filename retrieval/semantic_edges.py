@@ -74,17 +74,22 @@ _HEADING_ONLY = re.compile(r"^#{1,6}\s*\S.*$")
 
 
 def is_noise_chunk(text: str) -> bool:
-    """这个 chunk 是不是建边时的噪声。
+    """这个 chunk 是不是建边时的噪声（现在退化成一道【安全网】）。
 
-    ⚠️ 【只影响建边，不影响 RAG】——
-       标题块留在索引里对引用溯源有用（显示章节路径），
-       但它不该参与建边：
-       · 实测 2914 个 chunk 里有 94 个纯标题块
-       · 它们在 rerank 里分数虚高（"## 5 Experiments" 对 tag=测试 得 0.3498）
-       · 被采用的 chunk 里 10% 是这种短块 —— llava 在 4 个 tag 里误召回就是它干的
+    ⚠️ 【根因已经修好了】——
+       纯标题块（"## 5 Experiments"）的根因是【切分 bug】：
+       RecursiveCharacterTextSplitter 会在标题后断开（markdown 标题后有空行）。
+       现在在切分层就合并掉了（见 retrieval/chunker.py 的 merge_heading_only），
+       实测 2813 个 chunk 里【纯标题块 = 0】。
 
-    ⚠️ 为什么不在切分层解决：合并标题和正文要重建整个索引，
-       会动到 RAG 主链路。边缘过滤零风险。
+    ⚠️ 为什么还留着这道过滤：
+       建边是整个系统里唯一"按分数取阈值"的地方，
+       一旦索引里又冒出短块，rerank 给它们的分数会虚高
+       （实测 "## 5 Experiments" 对 tag=测试 得 0.3498，比真正的测试文档还高），
+       阈值会被它们拉偏。
+       —— 这道过滤现在是【零成本、不该触发、但一旦触发就救命】的兜底。
+
+    ⚠️ 只影响建边，不影响 RAG：检索侧保留原样（引用溯源还要用章节路径）。
     """
     stripped = text.strip()
     if not stripped:

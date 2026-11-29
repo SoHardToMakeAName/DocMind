@@ -16,6 +16,7 @@ qdrant_client，行为完全可控。
 """
 from __future__ import annotations
 
+import atexit
 import hashlib
 import threading
 from pathlib import Path
@@ -114,6 +115,22 @@ class VectorStore:
 
         self._client = QdrantClient(path=str(self.path))
         self._ensure_collection(Distance, SparseVectorParams, VectorParams)
+
+        # ⚠️ 嵌入式 Qdrant 在【解释器退出】时析构会炸：
+        #    "ImportError: sys.meta_path is None, Python is likely shutting down"
+        #    （qdrant-client 的 __del__ 在关停期还想 import）
+        #    注册一个 atexit 先关掉 client，把那条噪音盖掉。
+        atexit.register(self.close)
+
+    def close(self) -> None:
+        """关掉客户端（幂等）。"""
+        client = getattr(self, "_client", None)
+        if client is None:
+            return
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001 —— 关不关得掉都无所谓
+            pass
 
     def _ensure_collection(self, Distance, SparseVectorParams, VectorParams) -> None:
         """⚠️ 嵌入式模式下必须显式建 collection，否则 upsert 报 Collection not found。

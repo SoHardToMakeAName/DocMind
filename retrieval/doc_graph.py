@@ -193,6 +193,7 @@ def build_edges(
     graph: DocGraph,
     documents_dir: Path | None = None,
     semantic: bool = True,
+    store=None,
 ) -> dict:
     """重建图。返回统计。
 
@@ -249,7 +250,10 @@ def build_edges(
     if semantic:
         from retrieval.semantic_edges import TagEdgeBuilder
 
-        result = TagEdgeBuilder(registry, graph).build(verbose=False)
+        # ⚠️ store 一定要【复用外面那个】：
+        #    Qdrant 的本地模式同一时刻只允许一个 client 打开存储目录，
+        #    自己 new 一个会报 "already accessed by another instance"。
+        result = TagEdgeBuilder(registry, graph, store=store).build(verbose=False)
         stats["sem"] = result["stats"]["edges"]
 
     # ── 机制③ qa 关联 ──
