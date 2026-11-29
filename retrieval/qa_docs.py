@@ -370,7 +370,8 @@ def save_qa_doc(
     if not doc_id:
         return {"ok": False, "error": "入库失败：拿不到 doc_id", "path": str(path)}
 
-    # ── 3. 建 qa 边 ──
+    # ── 3. 建边 ──
+    #    ① qa 边（机制③）：这篇问答 ↔ 那轮问答检索到的原始文档
     n_edges = 0
     if source_doc_ids:
         try:
@@ -378,11 +379,31 @@ def save_qa_doc(
         except Exception:  # noqa: BLE001 —— 建边失败不该让文档入库白费
             n_edges = 0
 
+    #    ② 语义边（机制②）：用这篇 QA 的 tag 去检索，
+    #       找到语义上挨着的文档 —— 和普通文档入库时走同一条路（增量）
+    n_sem = 0
+    try:
+        from retrieval.backend import get_store
+        from retrieval.doc_graph import build_edges_for_doc
+        from retrieval.registry import DocRegistry
+
+        s = build_edges_for_doc(
+            DocRegistry(),
+            get_graph(),
+            doc_id,
+            semantic=True,
+            store=get_store(),
+        )
+        n_sem = s.get("sem", 0)
+    except Exception:  # noqa: BLE001
+        n_sem = 0
+
     return {
         "ok": True,
         "doc_id": doc_id,
         "path": str(path),
         "edges": n_edges,
+        "sem_edges": n_sem,
         "title": title,
     }
 
@@ -390,30 +411,30 @@ def save_qa_doc(
 def _ingest_one_file(path: Path) -> str | None:
     """把一个文件入库，返回 doc_id。
 
-    ⚠️ 复用 ingest_directory（而不是自己重写一遍入库）——
+    ⚠️ 复用 ingest_file（而不是自己重写一遍入库）——
        这样 QA 文档和普通文档【走的是同一条路】，
        将来入库逻辑改了，QA 文档自动跟着改。
     """
     from retrieval.backend import get_store
     from retrieval.chunker import DocumentChunker
-    from retrieval.ingest import ingest_directory
+    from retrieval.ingest import ingest_file
     from retrieval.registry import DocRegistry
 
     registry = DocRegistry()
     chunker = DocumentChunker()
     store = get_store()
 
-    ingest_directory(
+    result = ingest_file(
+        path,
         documents_dir=config.DOCUMENTS_DIR,
         registry=registry,
         chunker=chunker,
         store=store,
         force=False,
-        verbose=False,
-        # ⚠️ 不在这里重建图 —— 重建要 20 秒（语义边要检索+rerank），
-        #    而且会顺手把别的东西也重算一遍。图的重建是独立的事。
-        build_graph=False,
     )
+    if result.error:
+        raise RuntimeError(result.error)
 
-    rel = str(path.relative_to(config.DOCUMENTS_DIR)).replace("\\", "/")
-    return registry.find_by_path(rel)
+    return registry.find_by_path(
+        str(path.relative_to(config.DOCUMENTS_DIR)).replace("\\", "/")
+    )

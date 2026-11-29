@@ -79,14 +79,22 @@ def ingest_directory(
     force: bool = False,
     verbose: bool = True,
     build_graph: bool = True,
+    full_rebuild: bool = False,
 ) -> list[IngestResult]:
     """把目录里**还没入库**的文档入库。
 
     force=True 时无视注册表，全部重新处理（改了切分参数后重建索引时用）。
 
-    build_graph=True 时最后【重建文档关系图】——
-    三种边都依赖全局（tag 边要看所有文档、显式链接要按文件名匹配），
-    增量维护的 bug 面积远大于重建的成本。
+    build_graph=True 时最后【建边】：
+        · 默认【增量】—— 只给这次新入库的文档建边
+          （用它们自己的 tag 检索 + 建边），不重建全图
+        · 文档数比上次全量重建增长了 GRAPH_REBUILD_GROWTH（10%）→ 自动全量重建
+        · full_rebuild=True → 无条件全量重建（主人手动要求时用）
+
+    ⚠️ 为什么不"每次入库都全量重建"：
+       全量重建 = O(tag 数) 次「检索 + rerank」，tag 数随文档数线性涨。
+       32 篇 → 17~21 秒；10 万篇 → 几十分钟。
+       增量只要跑新文档自己的 1~3 个 tag → 1~3 秒。
     """
     documents_dir = Path(documents_dir or config.DOCUMENTS_DIR)
     registry = registry or DocRegistry()
@@ -111,30 +119,141 @@ def ingest_directory(
                 )
             print(f"  [{i:>2}/{len(files)}] {path.name[:44]:<46} {status}")
 
-    # ── 重建图 ──
+    # ── 建边 ──
     #    ⚠️ 放在最后 —— 建边要读注册表和文件，得等文档都入库完
+    new_doc_ids = [
+        r.doc_id for r in results if not r.skipped and not r.error and r.doc_id
+    ]
     if build_graph:
-        try:
-            from retrieval.doc_graph import build_edges, get_graph
+        _update_graph(
+            registry,
+            new_doc_ids,
+            documents_dir=documents_dir,
+            store=store,
+            full_rebuild=full_rebuild,
+            verbose=verbose,
+        )
 
-            # ⚠️ 语义边要【检索】才能建（tag 当 query 检索 + rerank），
-            #    所以没加载向量模型时建不了 —— 只建显式链接边。
-            semantic = store is not None
+    return results
+
+
+def _update_graph(
+    registry,
+    new_doc_ids: list[str],
+    documents_dir: Path | None = None,
+    store=None,
+    full_rebuild: bool = False,
+    verbose: bool = True,
+) -> dict:
+    """建边 —— 入库之后的"图更新"步骤。
+
+    【策略】
+        默认【增量】：只给这次新入库的文档建边
+        （用它们自己的 tag 检索 + 建边），不重建全图。
+
+        全量重建的成本 = O(tag 数) 次「检索 + rerank」，
+        而 tag 数随文档数线性增长：
+            32 篇 / 14 个 tag  → 17~21 秒
+            10 万篇 / 几千个 tag → 几十分钟
+        所以不能"每加一篇就重建全图"。
+
+        全量重建只在两种时候发生：
+          ① 主人手动（scripts/rebuild_graph.py 或 CLI 的 /rebuild）
+          ② 文档数比上次全量重建时增长了 10%（config.GRAPH_REBUILD_GROWTH）
+             —— 增量建边只管新文档，老文档之间的边会越来越旧，
+                定期全量重建一次把它们刷新掉
+    """
+    documents_dir = Path(documents_dir or config.DOCUMENTS_DIR)
+    stats = {"link": 0, "sem": 0, "mode": "incremental"}
+
+    try:
+        from retrieval.doc_graph import (
+            build_edges,
+            build_edges_for_doc,
+            get_graph,
+            should_full_rebuild,
+        )
+
+        graph = get_graph()
+
+        # ⚠️ 语义边要【检索】才能建（tag 当 query 检索 + rerank），
+        #    所以没加载向量模型时建不了 —— 只建显式链接边。
+        semantic = store is not None
+
+        if full_rebuild or should_full_rebuild(registry, graph):
             stats = build_edges(
-                registry, get_graph(), documents_dir, semantic=semantic, store=store
+                registry, graph, documents_dir, semantic=semantic, store=store
             )
+            stats["mode"] = "full"
+            if verbose:
+                why = "手动要求" if full_rebuild else "文档数增长超过阈值"
+                print(
+                    f"  图：全量重建（{why}）· 显式引用 {stats['link']} · "
+                    f"tag语义边 {stats['sem']} · qa关联 {stats['qa']}"
+                )
+        else:
+            # ── 增量：只给新文档建边 ──
+            total = {"link": 0, "sem": 0}
+            for doc_id in new_doc_ids:
+                s = build_edges_for_doc(
+                    registry,
+                    graph,
+                    doc_id,
+                    documents_dir=documents_dir,
+                    semantic=semantic,
+                    store=store,
+                )
+                total["link"] += s.get("link", 0)
+                total["sem"] += s.get("sem", 0)
+            stats = {"link": total["link"], "sem": total["sem"], "mode": "incremental"}
             if verbose:
                 print(
-                    f"  图：显式引用 {stats['link']} · tag语义边 {stats['sem']} · "
-                    f"qa关联 {stats['qa']}"
+                    f"  图：增量建边 {len(new_doc_ids)} 篇 → "
+                    f"显式引用 +{total['link']} · tag语义边 +{total['sem']}"
                 )
                 if not semantic:
                     print("    （未加载向量模型，语义边跳过）")
-        except Exception as exc:  # noqa: BLE001 —— 建边失败不该让入库失败
-            if verbose:
-                print(f"  ⚠️ 建边失败：{exc}")
+    except Exception as exc:  # noqa: BLE001 —— 建边失败不该让入库失败
+        if verbose:
+            print(f"  ⚠️ 建边失败：{exc}")
+        stats["error"] = str(exc)
 
-    return results
+    return stats
+
+
+def ingest_file(
+    path: Path,
+    documents_dir: Path | None = None,
+    registry: DocRegistry | None = None,
+    chunker: DocumentChunker | None = None,
+    store=None,
+    force: bool = False,
+    build_graph: bool = True,
+) -> IngestResult:
+    """只入库【一个】文件（不走整目录扫描），并给它建边。
+
+    ⚠️ 为什么单独开一个：QA 文档入库时只想处理这一篇 ——
+       整目录扫描会把全库的文件都过一遍（已入库的会跳过，
+       但还是白跑一遍文件列表 + 注册表查询）。
+
+    ⚠️ 建边是【内建】在这一步里的 —— "入库一篇文档"就该包含
+       "给它连边"，否则谁忘了调就少了一条边。
+    """
+    documents_dir = Path(documents_dir or config.DOCUMENTS_DIR)
+    registry = registry or DocRegistry()
+    chunker = chunker or DocumentChunker()
+    result = _ingest_one(path, documents_dir, registry, chunker, store, force)
+
+    if build_graph and not result.error and not result.skipped and result.doc_id:
+        _update_graph(
+            registry,
+            [result.doc_id],
+            documents_dir=documents_dir,
+            store=store,
+            verbose=False,
+        )
+
+    return result
 
 
 def _ingest_one(

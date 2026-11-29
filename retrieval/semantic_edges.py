@@ -201,8 +201,65 @@ class TagEdgeBuilder:
         return {"stats": stats, "details": details}
 
     # ── 单个 tag ──────────────────────────────────────────
-    def _build_for_tag(self, tag: str, member_ids: list[str], titles: dict):
-        """处理一个 tag：检索 → rerank → Otsu → doc 分 → 建边。"""
+    # ── ⭐ 增量建边：只给一篇新文档连边 ──────────────────
+    def build_for_doc(
+        self, doc_id: str, tags: list[str], titles: dict | None = None
+    ) -> dict:
+        """只给【一篇文档】建边 —— 新上传文档时用。
+
+        做法：拿这篇文档的每一个 tag 当检索种子，算出候选集，
+              然后这篇文档 ↔ 候选集里的每一篇连边。
+
+        ⚠️ 为什么可以这么做（这是"加一篇文档不用重建全图"的前提）：
+           sem 边的语义是"这两篇在某个 tag 的语义空间里挨着"，
+           而这个判断只依赖【那一个 tag 的检索结果】，
+           不依赖"全库所有 tag 的检索结果"。
+           所以新来一篇，跑它自己那几个 tag 就够了。
+
+        ⚠️ 代价：新文档连上了它检索到的文档，
+           但老文档之间的边不会因为新文档的加入而重算
+           （那是全量重建的活，由主人手动触发或 10% 阈值触发）。
+        """
+        titles = titles or {}
+        n_edges = 0
+        n_tags = 0
+        neighbors: list[dict] = []
+
+        for tag in tags:
+            cand = self._candidates(tag)
+            if not cand:
+                continue
+            n_tags += 1
+            scores = cand["doc_scores"]
+            for other, score in sorted(scores.items(), key=lambda kv: -kv[1]):
+                if other == doc_id:
+                    continue
+                if self.graph.add_edge(doc_id, other, KIND_SEM):
+                    n_edges += 1
+                    neighbors.append(
+                        {
+                            "tag": tag,
+                            "doc_id": other,
+                            "title": titles.get(other, other),
+                            "score": score,
+                        }
+                    )
+
+        return {
+            "doc_id": doc_id,
+            "tags": list(tags),
+            "tags_used": n_tags,
+            "edges": n_edges,
+            "neighbors": neighbors,
+        }
+
+    # ── 单个 tag ──────────────────────────────────────────
+    def _candidates(self, tag: str) -> dict | None:
+        """算出一个 tag 的【候选文档集合】：{doc_id: doc 分}。
+
+        ⚠️ 这一步是【只算不连边】—— 全量重建和增量建边共用它。
+           返回 None = 这个 tag 建不出边（太抽象 / 检索不到）。
+        """
         # ── 1. 检索（只用 dense，避开 BM42 的字面噪声）──
         #    ⚠️ BM42 会把参考文献里的词、示例里的词当命中
         #       （实测 CLIP 被 tag=影评 召回，命中的是 "ZERO-SHOT CLIP"）
@@ -219,7 +276,7 @@ class TagEdgeBuilder:
         order = sorted(range(len(hits)), key=lambda i: -scores[i])
         sorted_scores = [scores[i] for i in order]
         sorted_doc_ids = [hits[i]["payload"].get("doc_id") for i in order]
-        sorted_texts = [hits[i]["payload"].get("text", "") for i in order]
+        sorted_texts = [texts[i] for i in order]
 
         # ── 3. 门槛：最高分太低 → 这个 tag 建不出好边 ──
         if sorted_scores[0] < self.min_tag_score:
@@ -260,6 +317,19 @@ class TagEdgeBuilder:
         if not doc_scores:
             return None
 
+        return {
+            "doc_scores": doc_scores,
+            "n_chunks": cut.index,
+            "threshold": cut.threshold,
+        }
+
+    def _build_for_tag(self, tag: str, member_ids: list[str], titles: dict):
+        """处理一个 tag：检索 → rerank → Otsu → doc 分 → 建边。"""
+        cand = self._candidates(tag)
+        if not cand:
+            return None
+
+        doc_scores = cand["doc_scores"]
         members = set(member_ids)
         inside = {d for d in doc_scores if d in members}
         outside = {d for d in doc_scores if d not in members}
@@ -286,8 +356,8 @@ class TagEdgeBuilder:
         return {
             "tag": tag,
             "n_members": len(member_ids),
-            "n_chunks": cut.index,
-            "threshold": cut.threshold,
+            "n_chunks": cand["n_chunks"],
+            "threshold": cand["threshold"],
             "n_docs": len(doc_scores),
             "n_outside": len(outside),
             "n_edges": n_edges,

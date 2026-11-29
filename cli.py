@@ -36,6 +36,7 @@ DocMind CLI —— 输入问题开始对话
   /new      换一个会话 id（清空上下文）
   /listdoc  列出所有已入库的文档
   /deldoc   删除一篇文档（/deldoc <doc_id 或标题>）
+  /rebuild  全量重建文档关系图（增量之外的"刷新陈旧边"）
   exit      退出
 
 提示：python gui.py 可以把一段聊天记录存成 QA 文档（检索得到、还能建边）"""
@@ -120,6 +121,31 @@ def _cmd_deldoc(arg: str) -> None:
         print(f"   ❌ 删除失败：{result.get('error')}")
 
 
+def _cmd_rebuild() -> None:
+    """全量重建文档关系图。
+
+    ⚠️ 平时【不需要】做这件事：
+       新上传文档时是增量建边的（只跑新文档自己的 tag，1~3 秒）。
+       全量重建是 O(tag 数) 次「检索 + rerank」，
+       文档多了会到几十分钟 —— 所以只在"边旧了"或者刚改完 tag 时做。
+    """
+    import config as _config
+    from retrieval.doc_graph import build_edges, get_graph
+    from retrieval.registry import DocRegistry
+
+    print("   正在全量重建文档关系图（tag 语义边要检索 + rerank，要等一会儿）…")
+    try:
+        stats = build_edges(
+            DocRegistry(), get_graph(), _config.DOCUMENTS_DIR, semantic=True
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"   ❌ 重建失败：{type(exc).__name__}: {exc}")
+        return
+    print(
+        f"   ✅ 显式引用 {stats['link']} · tag语义边 {stats['sem']} · qa关联 {stats['qa']}"
+    )
+
+
 def _last_answer(result: dict) -> str | None:
     """取最后一条"没有 tool_call 的 AI 消息" —— 那才是给人看的答案。
 
@@ -189,6 +215,10 @@ def main() -> int:
 
             if user.startswith("/deldoc"):
                 _cmd_deldoc(user[len("/deldoc"):].strip())
+                continue
+
+            if user.startswith("/rebuild"):
+                _cmd_rebuild()
                 continue
 
             if user == "/new":

@@ -47,7 +47,7 @@ cp .env.example .env   # 填 DEEPSEEK_API_KEY / TAVILY_API_KEY
 ```bash
 # 1. 命令行对话（多轮、有记忆）
 .venv/Scripts/python.exe cli.py [会话名]
-#    会话内：/state /new /listdoc /deldoc
+#    会话内：/state /new /listdoc /deldoc /rebuild
 
 # 2. 图形界面 —— 把一段聊天记录存成 QA 文档
 .venv/Scripts/python.exe gui.py        # http://127.0.0.1:7860

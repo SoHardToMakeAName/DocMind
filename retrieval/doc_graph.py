@@ -67,6 +67,11 @@ CREATE TABLE IF NOT EXISTS edges (
 
 CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src);
 CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst);
+
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
 """
 
 KIND_LINK = "link"
@@ -196,6 +201,19 @@ class DocGraph:
             except Exception:  # noqa: BLE001
                 pass
 
+    # ── 图的元信息（上次全量重建时的文档数等）──────────────
+    def set_meta(self, key: str, value: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, str(value))
+            )
+            self._conn.commit()
+
+    def get_meta(self, key: str, default: str | None = None) -> str | None:
+        cur = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,))
+        row = cur.fetchone()
+        return row[0] if row else default
+
 
 # ═══════════════════════════════════════════════════════════
 # 建边
@@ -281,7 +299,133 @@ def build_edges(
         if graph.add_edge(a, b, KIND_QA):
             stats["qa"] += 1
 
+    # ── 记下"刚重建过"—— 增量建边时用它判断什么时候该再重建一次 ──
+    mark_rebuilt(graph, len(docs))
+
     return stats
+
+
+# ═══════════════════════════════════════════════════════════
+# 增量建边 —— 新上传一篇文档时用
+# ═══════════════════════════════════════════════════════════
+
+META_LAST_REBUILD = "last_rebuild_n_docs"
+"""meta 表里的键：上次【全量重建】时的文档数。
+
+⚠️ 用来判断"该不该全量重建了"—— 见 should_full_rebuild。
+"""
+
+
+def build_edges_for_doc(
+    registry,
+    graph: DocGraph,
+    doc_id: str,
+    documents_dir: Path | None = None,
+    semantic: bool = True,
+    store=None,
+    verbose: bool = False,
+) -> dict:
+    """⭐ 只给【一篇新文档】建边 —— 不重建全图。
+
+    做什么：
+      · link 边：扫这篇文档自己的 `[[name]]` → 解析成 doc_id → 连边
+      · sem 边：拿这篇文档的【每一个 tag】当检索种子 → 算出候选集 →
+                这篇文档 ↔ 候选集里的每一篇连边
+
+    ⚠️ 为什么可以只做这一篇：
+       sem 边的判断（"这两篇在某 tag 的语义空间里挨着"）
+       只依赖【那一个 tag 的检索结果】，不依赖全库所有 tag 的检索结果。
+       所以新来一篇文档，跑它自己那几个 tag 就够了。
+
+    ⚠️ 代价（明说）：
+       · 老文档之间的边不会因为新文档的加入而重算
+       · 别的文档的 `[[新文档]]` 引用不会立刻被认出来
+         （那需要扫全库 → 等下次全量重建）
+       这两条都是【用"边会慢慢变旧"换"不重建全图"】，是刻意的取舍。
+    """
+    documents_dir = Path(documents_dir or config.DOCUMENTS_DIR)
+    doc = registry.get(doc_id)
+    if not doc:
+        return {"link": 0, "sem": 0, "error": "文档不在注册表里"}
+
+    stats = {"link": 0, "sem": 0, "tags_used": 0, "neighbors": []}
+
+    # ── 机制① 显式引用（只扫这一篇）──
+    if doc.get("format") != "pdf":  # ⚠️ PDF 是二进制，正则扫会匹配到垃圾
+        p = documents_dir / doc["path"]
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            text = ""
+        if text:
+            by_stem = {
+                Path(d["path"]).stem: d["doc_id"] for d in registry.list_all()
+            }
+            by_title = {d["title"]: d["doc_id"] for d in registry.list_all()}
+            for raw in LINK_RE.findall(text):
+                name = raw.strip()
+                target = (
+                    by_stem.get(name)
+                    or by_title.get(name)
+                    or by_title.get(name.removesuffix(Path(doc["path"]).suffix))
+                )
+                if target and target != doc_id:
+                    if graph.add_edge(doc_id, target, KIND_LINK):
+                        stats["link"] += 1
+
+    # ── 机制② tag 语义边（用这篇文档自己的 tag）──
+    if semantic:
+        import json as _json
+
+        from retrieval.semantic_edges import TagEdgeBuilder
+
+        tags = _json.loads(doc.get("tags_json") or "[]")
+        if tags:
+            builder = TagEdgeBuilder(registry, graph, store=store)
+            result = builder.build_for_doc(
+                doc_id, tags, {d["doc_id"]: d["title"] for d in registry.list_all()}
+            )
+            stats["sem"] = result["edges"]
+            stats["tags_used"] = result["tags_used"]
+            stats["neighbors"] = result["neighbors"]
+            if verbose:
+                print(
+                    f"  增量建边：{doc.get('title', '')[:24]} "
+                    f"tag {result['tags_used']} 个 → 新增 {result['edges']} 条边"
+                )
+
+    return stats
+
+
+def should_full_rebuild(registry, graph: DocGraph, growth: float | None = None) -> bool:
+    """该不该做一次全量重建？
+
+    规则：距离上次全量重建，文档数增长了【10%】就重建。
+
+    ⚠️ 为什么要有这条：
+       增量建边只处理新文档自己的 tag，
+       所以"老文档之间的边"会随着文档变多越来越旧。
+       定期全量重建一次，把这些陈旧的边刷新掉。
+
+    ⚠️ 第一次（没记录过）→ 返回 True（顺便建立基线）。
+    """
+    growth = config.GRAPH_REBUILD_GROWTH if growth is None else growth
+    n_now = registry.count()
+    last = graph.get_meta(META_LAST_REBUILD)
+    if last is None:
+        return True
+    try:
+        last_n = int(last)
+    except ValueError:
+        return True
+
+    need = max(1, int(last_n * growth + 0.999))
+    return (n_now - last_n) >= need
+
+
+def mark_rebuilt(graph: DocGraph, n_docs: int) -> None:
+    """记下"刚刚全量重建过，当时有 n_docs 篇文档"。"""
+    graph.set_meta(META_LAST_REBUILD, str(n_docs))
 
 
 def add_qa_edges(graph: DocGraph, qa_doc_id: str, source_doc_ids: list[str]) -> int:
