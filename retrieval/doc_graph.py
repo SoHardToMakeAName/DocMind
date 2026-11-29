@@ -243,10 +243,15 @@ def build_edges(
     documents_dir = Path(documents_dir or config.DOCUMENTS_DIR)
     docs = registry.list_all()
 
-    # ── ⚠️ 先把 qa 边【捞出来】——下面 graph.clear() 会清空全表 ──
-    #    qa 边不是从文档内容能推出来的（是"用户当时查了哪些文档"的历史），
-    #    清掉就再也回不来了 —— 主人存的每一条 QA 都会失去它的来源链接。
-    qa_edges = [(a, b) for a, b, k in graph.edges(KIND_QA)]
+    # ── ⚠️ 先把【这次重算不出来】的边【捞出来】——下面 graph.clear() 会清空全表 ──
+    #    ① qa 边：不是从文档内容能推出来的（是"用户当时查了哪些文档"的历史），
+    #       清掉就再也回不来了 —— 主人存的每一条 QA 都会失去它的来源链接。
+    #    ② 语义边（只在 semantic=False 时）：语义边要【检索+rerank】才能算，
+    #       没加载向量模型就算不了 —— 这种情况下绝不能清掉它们，
+    #       否则 `ingest.py --no-vectors` 会把主人辛苦建的语义边全抹了。
+    keep_edges = [(a, b, k) for a, b, k in graph.edges(KIND_QA)]
+    if not semantic:
+        keep_edges += [(a, b, k) for a, b, k in graph.edges(KIND_SEM)]
 
     graph.clear()
 
@@ -291,13 +296,17 @@ def build_edges(
         result = TagEdgeBuilder(registry, graph, store=store).build(verbose=False)
         stats["sem"] = result["stats"]["edges"]
 
-    # ── 机制③ qa 关联 ──
+    # ── 机制③ qa 关联 + ② 语义边（算不了的那部分）──
     #    qa 文档是"用户把一段问答存成文档"产生的，它和那轮问答检索到的
     #    原始文档连边。这些边在 qa 文档入库时单独写入（见 add_qa_edges），
     #    重建时【保留】——它们不是从文档内容能推出来的。
-    for a, b in qa_edges:
-        if graph.add_edge(a, b, KIND_QA):
-            stats["qa"] += 1
+    for a, b, k in keep_edges:
+        graph.add_edge(a, b, k)
+
+    # 统计用【最终边数】，不是"这次新建了几条"——
+    # 这样"语义边被保留"和"语义边被重算"两种情况的数字都对得上。
+    stats["qa"] = graph.count(KIND_QA)
+    stats["sem"] = graph.count(KIND_SEM)
 
     # ── 记下"刚重建过"—— 增量建边时用它判断什么时候该再重建一次 ──
     mark_rebuilt(graph, len(docs))

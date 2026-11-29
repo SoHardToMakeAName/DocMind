@@ -49,10 +49,11 @@ cp .env.example .env   # 填 DEEPSEEK_API_KEY / TAVILY_API_KEY
 .venv/Scripts/python.exe cli.py [会话名]
 #    会话内：/state /new /listdoc /deldoc /rebuild
 
-# 2. 图形界面 —— 把一段聊天记录存成 QA 文档
+# 2. 图形界面
 .venv/Scripts/python.exe gui.py        # http://127.0.0.1:7860
-#    选会话 → 选起止消息 → 生成草稿 → 保存入库
-#    存进去的 QA 文档和它当时引用的原始文档建边（机制③）
+#    💬 对话（答案带决策痕迹折叠块 + 引用来源块）
+#    📁 文档（上传入库 / 列表 / 删除）
+#    📚 QA 文档（把一段聊天记录存成可检索的文档，机制③）
 ```
 
 📖 设计与取舍见 [`docs/DAY3_SPEC.md`](docs/DAY3_SPEC.md)（子 agent / 文档图 / 上下文压缩）

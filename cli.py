@@ -15,10 +15,10 @@ from __future__ import annotations
 
 import sys
 
-from langchain_core.messages import AIMessage, HumanMessage
-from langgraph.types import Command
+import chat_core
 
-from agent.main.graph import build_graph, get_checkpointer
+# ⚠️ 以前这里直接 import 了 langchain 的消息类型和 Command，
+#    现在对话逻辑统一在 chat_core.py 里 —— 这个文件只剩"打印"的事。
 
 # Windows 控制台默认 GBK：
 #   · stdout 用 GBK → 打印 emoji 报 UnicodeEncodeError
@@ -146,33 +146,8 @@ def _cmd_rebuild() -> None:
     )
 
 
-def _last_answer(result: dict) -> str | None:
-    """取最后一条"没有 tool_call 的 AI 消息" —— 那才是给人看的答案。
-
-    注意：human_feedback 节点也会写一条 AIMessage（澄清问题），
-    所以不能简单取 messages[-1]。
-    """
-    for msg in reversed(result.get("messages", [])):
-        if isinstance(msg, AIMessage) and not getattr(msg, "tool_calls", None):
-            if msg.content:
-                return msg.content
-    return None
-
-
-def _print_trace(result: dict) -> None:
-    """打印本轮的决策痕迹，方便调试。"""
-    action = result.get("action")
-    count = result.get("search_count", 0)
-    sources = result.get("sources", [])
-    if action:
-        print(f"   [决策] action={action}  已检索={count} 次  来源={len(sources)} 条")
-    for src in sources:
-        title = src.get("doc_title", "?")
-        path = src.get("section_path", "")
-        print(f"          {src.get('source_id')}: {title} {path}".rstrip())
-
-
 def _print_state(graph, cfg) -> None:
+    """打印状态摘要。"""
     state = graph.get_state(cfg)
     print(f"   thread_id : {cfg['configurable']['thread_id']}")
     print(f"   挂起的节点 : {state.next or '（无）'}")
@@ -188,65 +163,64 @@ def main() -> int:
 
     print(BANNER)
 
-    # SqliteSaver.from_conn_string 是上下文管理器，必须用 with 打开
-    with get_checkpointer() as saver:
-        graph = build_graph(checkpointer=saver)
+    # ⚠️ 对话逻辑在 chat_core.stream() —— GUI 和 CLI 走的是【同一条路】。
+    #    这里只是"把它打印出来"的薄适配器（DEVELOPMENT_PLAN §7.4）。
+    #    早期两边各写一套 → 行为慢慢分叉（"GUI 里能问，CLI 里不行"）。
+    graph = chat_core.get_graph()
 
-        while True:
-            try:
-                user = input("\n你> ").strip()
-            except (EOFError, KeyboardInterrupt):
-                print()
-                break
+    while True:
+        try:
+            user = input("\n你> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
 
-            if not user:
+        if not user:
+            continue
+
+        if user.lower() in ("exit", "quit", "q"):
+            break
+
+        if user == "/state":
+            _print_state(graph, cfg)
+            continue
+
+        if user == "/listdoc":
+            _cmd_listdoc()
+            continue
+
+        if user.startswith("/deldoc"):
+            _cmd_deldoc(user[len("/deldoc"):].strip())
+            continue
+
+        if user.startswith("/rebuild"):
+            _cmd_rebuild()
+            continue
+
+        if user == "/new":
+            thread_id = chat_core.new_thread_id("cli")
+            cfg = {"configurable": {"thread_id": thread_id}}
+            print(f"   已切换到新会话：{thread_id}")
+            continue
+
+        # ── 跑一轮对话 ──
+        for ev in chat_core.stream(user, thread_id):
+            kind = ev.get("kind")
+            if kind == "user":
                 continue
+            if kind == "answer":
+                print(f"\n🤖 {ev.get('content', '')}")
+            elif kind == "metadata":
+                print(f"   [决策] {ev.get('log', '')}")
+            elif kind == "sources":
+                for s in ev.get("items", []):
+                    path = s.get("path") or ""
+                    print(f"          {s.get('id')}: {s.get('title', '')} {path}".rstrip())
+            elif kind == "error":
+                print(f"   ❌ {ev.get('content')}")
 
-            if user.lower() in ("exit", "quit", "q"):
-                break
-
-            if user == "/state":
-                _print_state(graph, cfg)
-                continue
-
-            if user == "/listdoc":
-                _cmd_listdoc()
-                continue
-
-            if user.startswith("/deldoc"):
-                _cmd_deldoc(user[len("/deldoc"):].strip())
-                continue
-
-            if user.startswith("/rebuild"):
-                _cmd_rebuild()
-                continue
-
-            if user == "/new":
-                thread_id = f"cli-{thread_id.split('-')[-1]}-{int(__import__('time').time())}"
-                cfg = {"configurable": {"thread_id": thread_id}}
-                print(f"   已切换到新会话：{thread_id}")
-                continue
-
-            # 图正挂起（等澄清）→ 本轮输入就是对澄清问题的回答
-            if graph.get_state(cfg).next:
-                result = graph.invoke(Command(resume=user), config=cfg)
-            else:
-                result = graph.invoke(
-                    {"messages": [HumanMessage(content=user)]}, config=cfg
-                )
-
-            # 又挂起了 → 打印澄清问题，继续等用户回答
-            interrupts = result.get("__interrupt__", [])
-            if interrupts:
-                for intr in interrupts:
-                    payload = intr.value if isinstance(intr.value, dict) else {"question": str(intr.value)}
-                    print(f"\n🤖 {payload.get('question', '（需要你补充信息）')}")
-                continue
-
-            answer = _last_answer(result)
-            if answer:
-                print(f"\n🤖 {answer}")
-            _print_trace(result)
+    print("再见 🐾")
+    return 0
 
     print("再见 🐾")
     return 0

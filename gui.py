@@ -1,27 +1,24 @@
-"""QA 文档的图形界面 —— 把一段聊天记录存成可检索的文档。
+"""DocMind 的图形界面。
 
 用法：
-    .venv/Scripts/python.exe gui.py          # 启动（默认 http://127.0.0.1:7860）
+    .venv/Scripts/python.exe gui.py          # http://127.0.0.1:7860
 
-流程：
-    ① 选一个会话（thread）
-    ② 选这段会话里的【起止消息】
-    ③ 填标题（可以自动生成）→ 点「生成草稿」→ LLM 总结成 markdown
-    ④ 看一眼草稿，改也行 → 点「保存入库」
-       → 写成 data/documents/qa/<标题>.md
-       → 走普通文档的入库流水线（注册表 + 父块 + 向量）
-       → 建 qa 边：QA 文档 ↔ 那轮问答检索到的原始文档
+三个面板：
+    💬 对话    —— 主界面。答案带【决策痕迹折叠块】和【引用来源块】
+    📁 文档    —— 上传入库 / 列表 / 删除
+    📚 QA 文档 —— 把一段聊天记录存成可检索的文档（机制③）
 
-⚠️ 为什么 QA 文档要放进 documents/ 而不是另存一份：
-   放进 documents/，它就是一篇【普通文档】——
-   能被 RAG 检索、能被引用、能被 /listdoc 看见、能被 /deldoc 删掉。
-   另存一份的话，它就成了检索不到的影子文档，等于白存。
+⚠️ 对话逻辑在 chat_core.py（纯 generator），这里只是薄适配器 ——
+   CLI 和 GUI 走的是同一条路，不会出现"GUI 里能问、CLI 里不行"。
 
-⚠️ 这里【不发任何东西到外面】：只有"生成草稿"那一步会调 LLM，
-   发出去的是主人自己选的那段对话。
+⚠️ 会上传到外面的是什么：
+    · 对话内容 → DeepSeek（编排 + 回答）
+    · 检索到的文档片段 → DeepSeek（回答的依据）
+    · 只有「上传入库」和「生成 QA 草稿」这两步是纯本地的。
 """
 from __future__ import annotations
 
+import shutil
 import sys
 from pathlib import Path
 
@@ -35,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[0]))
 
 import gradio as gr  # noqa: E402
 
+import chat_core  # noqa: E402
 import config  # noqa: E402
 from retrieval.qa_docs import (  # noqa: E402
     ChatMessage,
@@ -48,22 +46,207 @@ from retrieval.qa_docs import (  # noqa: E402
 # ═══════════════════════════════════════════════════════════
 # 状态
 # ═══════════════════════════════════════════════════════════
-_STATE: dict = {"messages": [], "thread_id": ""}
-"""GUI 的"当前选中"。
-
-⚠️ Gradio 的事件函数是无状态的（每次调用都可能重放），
-   所以选中的消息列表要放在模块级变量里 —— 这不是"全局状态污染"，
-   这是"当前打开的文件"（和文本编辑器一个道理）。
-"""
+_QA_STATE: dict = {"messages": [], "thread_id": ""}
+"""QA 面板的"当前选中"（跟文本编辑器一个道理，不是全局状态污染）。"""
 
 
+# ═══════════════════════════════════════════════════════════
+# 💬 对话
+# ═══════════════════════════════════════════════════════════
+def _sources_block(items: list[dict]) -> str:
+    """把来源拼成一个 markdown 块。"""
+    if not items:
+        return ""
+    lines = ["**📎 引用来源**"]
+    for s in items:
+        head = f"- `{s['id']}` **{s['title']}**"
+        if s.get("path"):
+            head += f" · `{s['path']}`"
+        if s.get("page"):
+            head += f" · p.{s['page']}"
+        lines.append(head)
+        if s.get("snippet"):
+            snippet = s["snippet"].replace("\n", " ")[:100]
+            lines.append(f"  > {snippet}…")
+    return "\n".join(lines)
+
+
+def respond(text, history, thread_id):
+    """对话主函数（生成器 —— Gradio 会边收边显示）。
+
+    ⚠️ 每 yield 一次就把【完整的 history】给回去 ——
+       Gradio 的 Chatbot 不接受"追加"，只接受"整个列表"。
+
+    ⚠️ yield 4 个值：chat / msg / history / thread_id
+       （chat 和 history 是同一份数据：前者给组件，后者给 State）
+    """
+    if not text or not text.strip():
+        yield history, "", history, thread_id
+        return
+
+    if not thread_id:
+        thread_id = chat_core.new_thread_id()
+
+    history = list(history or [])
+    history.append({"role": "user", "content": text})
+    yield history, "", history, thread_id  # 先把用户消息显示出来
+
+    for ev in chat_core.stream(text, thread_id):
+        kind = ev.get("kind")
+        if kind == "user":
+            continue  # GUI 自己已经加过了
+        if kind == "answer":
+            history.append({"role": "assistant", "content": ev.get("content", "")})
+        elif kind == "metadata":
+            history.append(
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "metadata": {
+                        "title": ev.get("title", "细节"),
+                        "duration": ev.get("duration"),
+                    },
+                }
+            )
+        elif kind == "sources":
+            block = _sources_block(ev.get("items", []))
+            if block:
+                history.append({"role": "assistant", "content": block})
+        elif kind == "error":
+            history.append(
+                {"role": "assistant", "content": f"❌ 出错了：{ev.get('content')}"}
+            )
+        yield history, "", history, thread_id
+
+    yield history, "", history, thread_id
+
+
+def reset_chat(history, thread_id):
+    """新会话。"""
+    return [], chat_core.new_thread_id()
+
+
+# ═══════════════════════════════════════════════════════════
+# 📁 文档
+# ═══════════════════════════════════════════════════════════
+def _doc_table_md() -> str:
+    """文档列表（markdown 表格）。"""
+    from retrieval.backend import list_documents
+
+    docs = list_documents()
+    if not docs:
+        return "（还没有文档）"
+
+    lines = [
+        "| doc_id | 标题 | 格式 | 字数 | 子块 | 度 | tag |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for d in docs:
+        tags = ", ".join(d.get("tags") or []) or "-"
+        lines.append(
+            f"| `{d['doc_id']}` | {d['title'][:24]} | {d['format']} | "
+            f"{d['char_len']} | {d['n_children']} | {d.get('degree', 0)} | {tags} |"
+        )
+    lines.append(f"\n共 {len(docs)} 篇")
+    return "\n".join(lines)
+
+
+def refresh_docs():
+    return _doc_table_md()
+
+
+def do_upload(file_obj, doc_id_dd):
+    """上传 → 入库 → 建边。
+
+    ⚠️ 走的是【普通文档的流水线】，所以上传完就能被检索到。
+       建边是【增量】的（只给这一篇建），不会重建全图。
+    """
+    if not file_obj:
+        return "（没选文件）", _doc_table_md()
+
+    src = Path(file_obj)
+    if not src.exists():
+        return f"❌ 文件不存在：{src}", _doc_table_md()
+
+    # 复制进文档库（保持原文件名 → 引用能回溯到主人自己的文件）
+    dest_dir = config.DOCUMENTS_DIR
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / src.name
+    if dest.resolve() != src.resolve():
+        # 同名就覆盖 —— "重新上传同名文件 = 替换内容"，
+        # 而入库那一步会先删掉这篇文档的旧向量，不会留下幽灵块。
+        shutil.copy2(src, dest)
+
+    try:
+        from retrieval.backend import get_store
+        from retrieval.chunker import DocumentChunker
+        from retrieval.ingest import ingest_file
+        from retrieval.registry import DocRegistry
+
+        registry = DocRegistry()
+        result = ingest_file(
+            dest,
+            documents_dir=config.DOCUMENTS_DIR,
+            registry=registry,
+            chunker=DocumentChunker(),
+            store=get_store(),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return f"❌ 入库失败：{type(exc).__name__}: {exc}", _doc_table_md()
+
+    if result.error:
+        return f"❌ {result.error}", _doc_table_md()
+
+    return (
+        f"✅ 已入库：{result.title}\n\n"
+        f"- doc_id：`{result.doc_id}`\n"
+        f"- {result.n_sections} 节 → {result.n_parents} 父块 → {result.n_children} 子块\n"
+        f"- 已按它的 tag 建边（增量）",
+        _doc_table_md(),
+    )
+
+
+def do_delete(doc_id: str, confirm: str):
+    """删除一篇文档。"""
+    if not doc_id:
+        return "（先选一篇文档）", _doc_table_md()
+    if (confirm or "").strip().lower() not in ("y", "yes", "是"):
+        return "（没确认，什么都没删 —— 在确认框里输入 y）", _doc_table_md()
+
+    from retrieval.backend import delete_document
+
+    res = delete_document(doc_id)
+    if not res.get("ok"):
+        return f"❌ 删除失败：{res.get('error')}", _doc_table_md()
+    removed = res["removed"]
+    return (
+        f"✅ 已删除 `{doc_id}`\n\n"
+        f"- 注册表 {'✓' if removed['registry'] else '✗'}\n"
+        f"- 父块 {'✓' if removed['parent_store'] else '✗'}\n"
+        f"- 向量 {'✓' if removed['vectors'] else '✗'}\n"
+        f"- 图上的边 {removed['edges']} 条",
+        _doc_table_md(),
+    )
+
+
+def _doc_choices():
+    from retrieval.backend import list_documents
+
+    return [
+        (f"{d['doc_id']}  {d['title'][:30]}", d["doc_id"])
+        for d in list_documents()
+    ]
+
+
+# ═══════════════════════════════════════════════════════════
+# 📚 QA 文档
+# ═══════════════════════════════════════════════════════════
 def _label(msg: ChatMessage) -> str:
     who = "用户" if msg.role == "user" else "助手"
     return f"#{msg.index} {who}：{msg.preview}"
 
 
-def refresh_threads():
-    """列出所有会话。"""
+def qa_refresh_threads():
     threads = list_threads()
     if not threads:
         return gr.update(choices=[], value=None), "（没有找到任何对话记录）"
@@ -74,11 +257,10 @@ def refresh_threads():
     return gr.update(choices=choices, value=choices[0][1]), f"找到 {len(threads)} 个会话"
 
 
-def on_thread_change(thread_id: str):
-    """切换会话 → 把消息列出来，起止默认选中整段。"""
+def qa_on_thread(thread_id: str):
     if not thread_id:
-        _STATE["messages"] = []
-        _STATE["thread_id"] = ""
+        _QA_STATE["messages"] = []
+        _QA_STATE["thread_id"] = ""
         return (
             gr.update(choices=[], value=None),
             gr.update(choices=[], value=None),
@@ -87,8 +269,8 @@ def on_thread_change(thread_id: str):
         )
 
     msgs = load_messages(thread_id)
-    _STATE["messages"] = msgs
-    _STATE["thread_id"] = thread_id
+    _QA_STATE["messages"] = msgs
+    _QA_STATE["thread_id"] = thread_id
 
     choices = [(_label(m), m.index) for m in msgs]
     if not choices:
@@ -108,29 +290,19 @@ def on_thread_change(thread_id: str):
 
 
 def _suggest_title(msgs: list[ChatMessage]) -> str:
-    """用第一个用户问题当标题的种子。"""
     for m in msgs:
         if m.role == "user":
             return m.content.replace("\n", " ").strip()[:40]
     return ""
 
 
-def on_draft(
-    thread_id: str,
-    start: int | None,
-    end: int | None,
-    title: str,
-    tags: str,
-):
-    """生成草稿（调 LLM 总结）。"""
-    msgs = _STATE.get("messages") or []
+def qa_on_draft(thread_id, start, end, title, tags):
+    msgs = _QA_STATE.get("messages") or []
     if not msgs:
         return "（先选一个会话）", ""
-
     if start is None or end is None:
         return "（先选起止消息）", ""
-    start = int(start)
-    end = int(end)
+    start, end = int(start), int(end)
     if start > end:
         start, end = end, start
 
@@ -142,7 +314,6 @@ def on_draft(
 
     body = summarize_chat(selected, build_model())
 
-    # ── 顺手把涉及的原始文档查出来（给用户看）──
     user_inputs = [m.content for m in selected if m.role == "user"]
     doc_ids, notes = source_doc_ids(thread_id, user_inputs, body)
     hint = (
@@ -152,18 +323,14 @@ def on_draft(
     return body, hint
 
 
-def on_save(thread_id: str, title: str, tags: str, body: str, hint: str):
-    """保存入库 + 建边。"""
+def qa_on_save(thread_id, title, tags, body, hint):
     if not body or not body.strip():
         return "（草稿是空的，先生成草稿）"
 
     tag_list = [t.strip() for t in (tags or "").replace("，", ",").split(",") if t.strip()]
 
-    msgs = _STATE.get("messages") or []
-    user_inputs = []
-    if msgs:
-        # 用【整个会话】的用户输入去查轨迹（草稿可能只覆盖一段）
-        user_inputs = [m.content for m in msgs if m.role == "user"]
+    msgs = _QA_STATE.get("messages") or []
+    user_inputs = [m.content for m in msgs if m.role == "user"]
 
     doc_ids, _ = source_doc_ids(thread_id, user_inputs, body)
 
@@ -177,80 +344,135 @@ def on_save(thread_id: str, title: str, tags: str, body: str, hint: str):
     if not result.get("ok"):
         return f"❌ 失败：{result.get('error')}"
 
-    lines = [
-        f"✅ 已保存：{result['title']}",
-        f"   doc_id : {result['doc_id']}",
-        f"   文件   : {result['path']}",
-        f"   qa 边  : {result['edges']} 条（连向 {len(doc_ids)} 篇原始文档）",
-        "",
-        "现在它就是一篇普通文档了 —— 可以被检索、被引用。",
-        "试试在命令行里问它相关的问题。",
-    ]
-    return "\n".join(lines)
+    return (
+        f"✅ 已保存：{result['title']}\n\n"
+        f"- doc_id：`{result['doc_id']}`\n"
+        f"- 文件：`{result['path']}`\n"
+        f"- qa 边：{result['edges']} 条（连向 {len(doc_ids)} 篇原始文档）\n"
+        f"- 语义边：{result.get('sem_edges', 0)} 条\n\n"
+        "它现在就是一篇普通文档了 —— 能被检索、被引用。"
+    )
 
 
+# ═══════════════════════════════════════════════════════════
+# 组装
+# ═══════════════════════════════════════════════════════════
 def build_ui():
-    with gr.Blocks(title="DocMind · QA 文档") as demo:
+    with gr.Blocks(title="DocMind · 个人文档助手") as demo:
+        history = gr.State([])
+        thread_id = gr.State("")
+
         gr.Markdown(
-            "# 把一段聊天记录存成文档\n"
-            "选会话 → 选起止消息 → 生成草稿 → 保存入库。"
-            "存进去的 QA 文档会和它当时引用的原始文档建边（机制③）。"
+            "# DocMind · 个人文档助手\n"
+            "本地文档检索 + 联网搜索 + 文档关系图。回答带**决策痕迹**和**引用来源**。"
         )
 
-        with gr.Row():
-            with gr.Column(scale=1):
-                thread_dd = gr.Dropdown(
-                    label="① 会话", choices=[], value=None,
-                    info="有对话记录的会话",
-                )
-                refresh_btn = gr.Button("🔄 刷新会话列表", size="sm")
-                status = gr.Markdown("")
+        with gr.Tabs():
+            # ── 💬 对话 ──
+            with gr.Tab("💬 对话"):
+                with gr.Row():
+                    with gr.Column(scale=3):
+                        chat = gr.Chatbot(
+                            height=520,
+                            label="对话",
+                            placeholder="问点你文档里的东西吧……（比如「韦伯的三种正当性」）",
+                        )
+                        with gr.Row():
+                            msg = gr.Textbox(
+                                label="",
+                                placeholder="输入问题，回车发送",
+                                scale=5,
+                                lines=1,
+                            )
+                            send = gr.Button("发送", variant="primary", scale=1)
+                            newbtn = gr.Button("新会话", scale=1)
 
-                start_dd = gr.Dropdown(
-                    label="② 起始消息", choices=[], value=None,
-                )
-                end_dd = gr.Dropdown(label="③ 结束消息", choices=[], value=None)
-                title_tb = gr.Textbox(label="④ 标题", placeholder="给这篇问答起个名字")
-                tags_tb = gr.Textbox(
-                    label="主题标签（逗号分隔）",
-                    placeholder="例：agent, 检索, 对比学习",
-                )
+                    with gr.Column(scale=1):
+                        gr.Markdown("### 📁 文档")
+                        upload = gr.File(
+                            label="上传文档",
+                            file_types=[".md", ".txt", ".pdf"],
+                            type="filepath",
+                        )
+                        up_btn = gr.Button("入库", variant="primary")
+                        up_log = gr.Markdown()
 
-            with gr.Column(scale=2):
-                draft_btn = gr.Button("✨ 生成草稿（调 LLM 总结）", variant="primary")
-                hint_md = gr.Markdown("")
-                body_tb = gr.Textbox(
-                    label="草稿（可以直接改）",
-                    lines=18,
-                    placeholder="点「生成草稿」之后这里会出现整理好的 markdown…",
-                )
-                save_btn = gr.Button("💾 保存入库并建边", variant="primary")
-                result_md = gr.Markdown("")
+                        docs_md = gr.Markdown(refresh_docs())
+                        refresh_btn = gr.Button("🔄 刷新列表")
 
-        refresh_btn.click(refresh_threads, outputs=[thread_dd, status])
+                        gr.Markdown("### 🗑 删除")
+                        doc_dd = gr.Dropdown(
+                            label="选一篇", choices=_doc_choices(), value=None
+                        )
+                        confirm_tb = gr.Textbox(
+                            label="确认（输入 y）", placeholder="y"
+                        )
+                        del_btn = gr.Button("删除", variant="stop")
+                        del_log = gr.Markdown()
+
+            # ── 📚 QA 文档 ──
+            with gr.Tab("📚 QA 文档"):
+                gr.Markdown(
+                    "把一段聊天记录存成**可检索的文档** —— "
+                    "主人的提问方式本身就是最好的检索式，存下来就成了可召回的知识。\n\n"
+                    "① 选会话 → ② 选起止消息 → ③ 生成草稿 → ④ 保存入库（并和原始文档建边）"
+                )
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        thread_dd = gr.Dropdown(
+                            label="① 会话", choices=[], value=None
+                        )
+                        refresh_t_btn = gr.Button("🔄 刷新会话列表", size="sm")
+                        qa_status = gr.Markdown("")
+                        start_dd = gr.Dropdown(label="② 起始消息", choices=[], value=None)
+                        end_dd = gr.Dropdown(label="③ 结束消息", choices=[], value=None)
+                        title_tb = gr.Textbox(label="④ 标题", placeholder="给这篇问答起个名字")
+                        tags_tb = gr.Textbox(
+                            label="主题标签（逗号分隔）", placeholder="例：agent, 检索"
+                        )
+                    with gr.Column(scale=2):
+                        draft_btn = gr.Button("✨ 生成草稿（调 LLM 总结）", variant="primary")
+                        hint_md = gr.Markdown("")
+                        body_tb = gr.Textbox(
+                            label="草稿（可以直接改）", lines=16
+                        )
+                        save_btn = gr.Button("💾 保存入库并建边", variant="primary")
+                        qa_result = gr.Markdown("")
+
+        # ── 事件 ──
+        send.click(respond, inputs=[msg, history, thread_id], outputs=[chat, msg, history, thread_id])
+        msg.submit(respond, inputs=[msg, history, thread_id], outputs=[chat, msg, history, thread_id])
+        newbtn.click(reset_chat, inputs=[history, thread_id], outputs=[chat, history, thread_id])
+
+        up_btn.click(do_upload, inputs=[upload, doc_dd], outputs=[up_log, docs_md])
+        refresh_btn.click(refresh_docs, outputs=[docs_md])
+        del_btn.click(do_delete, inputs=[doc_dd, confirm_tb], outputs=[del_log, docs_md])
+
+        refresh_t_btn.click(qa_refresh_threads, outputs=[thread_dd, qa_status])
         thread_dd.change(
-            on_thread_change,
+            qa_on_thread,
             inputs=[thread_dd],
-            outputs=[start_dd, end_dd, title_tb, status],
+            outputs=[start_dd, end_dd, title_tb, qa_status],
         )
         draft_btn.click(
-            on_draft,
+            qa_on_draft,
             inputs=[thread_dd, start_dd, end_dd, title_tb, tags_tb],
             outputs=[body_tb, hint_md],
         )
         save_btn.click(
-            on_save,
+            qa_on_save,
             inputs=[thread_dd, title_tb, tags_tb, body_tb, hint_md],
-            outputs=[result_md],
+            outputs=[qa_result],
         )
 
-        demo.load(refresh_threads, outputs=[thread_dd, status])
+        demo.load(lambda: chat_core.new_thread_id(), outputs=[thread_id])
 
     return demo
 
 
 def main() -> int:
-    print(f"QA 文档目录：{config.QA_DIR}")
+    print(f"文档目录：{config.DOCUMENTS_DIR}")
+    print(f"QA 目录  ：{config.QA_DIR}")
     demo = build_ui()
     demo.launch(server_name="127.0.0.1", server_port=7860)
     return 0

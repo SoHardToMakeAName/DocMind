@@ -191,6 +191,10 @@ def _update_graph(
                     f"  图：全量重建（{why}）· 显式引用 {stats['link']} · "
                     f"tag语义边 {stats['sem']} · qa关联 {stats['qa']}"
                 )
+                if not semantic:
+                    print(
+                        "    ⚠️ 没加载向量模型 → 语义边【没有重算】（保留了旧的）"
+                    )
         else:
             # ── 增量：只给新文档建边 ──
             total = {"link": 0, "sem": 0}
