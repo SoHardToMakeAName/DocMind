@@ -38,7 +38,21 @@ from agent.main.state import DocMindState
 from agent.web.graph import build_web_graph
 from llm import build_model
 
-DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+DATA_DIR = config.DATA_DIR
+"""对话历史（checkpointer）的落盘目录。
+
+⚠️ 之前写成 `Path(__file__).resolve().parents[1] / "data"` ——
+   graph.py 在 agent/main/ 下，parents[1] 是【agent/】不是项目根，
+   于是对话历史实际落在 agent/data/checkpoints.sqlite（和项目的数据目录分家了）。
+   统一走 config.DATA_DIR（项目根的 data/），别在子包里另开一份。
+"""
+
+CHECKPOINT_DB_PATH = DATA_DIR / "checkpoints.sqlite"
+"""对话历史数据库的完整路径。
+
+⚠️ 单独暴露出来 —— GUI 要直接查它（列会话），
+   不必为了列个会话就把整个 checkpointer 拉起来。
+"""
 
 
 def get_checkpointer():
@@ -57,7 +71,7 @@ def get_checkpointer():
           这里用 SqliteSaver 落盘。
     """
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    return SqliteSaver.from_conn_string(str(DATA_DIR / "checkpoints.sqlite"))
+    return SqliteSaver.from_conn_string(str(CHECKPOINT_DB_PATH))
 
 
 def build_graph(checkpointer=None):

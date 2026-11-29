@@ -135,6 +135,21 @@ class SignalStore:
         except Exception:  # noqa: BLE001
             return []
 
+    def turns_of_thread(self, thread_id: str) -> list[dict]:
+        """某个会话的所有轮次（按时间正序）。
+
+        ⚠️ 不能用 recent_turns() —— 它是"最近 N 轮"，
+           会话多了就漏掉早期的轮次。
+        """
+        try:
+            cur = self._conn.execute(
+                "SELECT * FROM turns WHERE thread_id=? ORDER BY started_at", (thread_id,)
+            )
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+        except Exception:  # noqa: BLE001
+            return []
+
     def count(self) -> dict[str, int]:
         try:
             turns = self._conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0]

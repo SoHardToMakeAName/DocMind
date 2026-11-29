@@ -184,6 +184,18 @@ class DocGraph:
             deg[dst] = deg.get(dst, 0) + 1
         return deg
 
+    def close(self) -> None:
+        """关掉数据库连接。
+
+        ⚠️ Windows 上不关连接就删 .sqlite 文件会报
+           "另一个程序正在使用此文件"（WinError 32）。
+        """
+        with self._lock:
+            try:
+                self._conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
 
 # ═══════════════════════════════════════════════════════════
 # 建边
@@ -212,6 +224,11 @@ def build_edges(
     """
     documents_dir = Path(documents_dir or config.DOCUMENTS_DIR)
     docs = registry.list_all()
+
+    # ── ⚠️ 先把 qa 边【捞出来】——下面 graph.clear() 会清空全表 ──
+    #    qa 边不是从文档内容能推出来的（是"用户当时查了哪些文档"的历史），
+    #    清掉就再也回不来了 —— 主人存的每一条 QA 都会失去它的来源链接。
+    qa_edges = [(a, b) for a, b, k in graph.edges(KIND_QA)]
 
     graph.clear()
 
@@ -260,7 +277,9 @@ def build_edges(
     #    qa 文档是"用户把一段问答存成文档"产生的，它和那轮问答检索到的
     #    原始文档连边。这些边在 qa 文档入库时单独写入（见 add_qa_edges），
     #    重建时【保留】——它们不是从文档内容能推出来的。
-    stats["qa"] = graph.count(KIND_QA)
+    for a, b in qa_edges:
+        if graph.add_edge(a, b, KIND_QA):
+            stats["qa"] += 1
 
     return stats
 

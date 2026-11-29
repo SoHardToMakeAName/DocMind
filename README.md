@@ -42,6 +42,22 @@ python scripts/download_models.py
 cp .env.example .env   # 填 DEEPSEEK_API_KEY / TAVILY_API_KEY
 ```
 
+## 两个入口
+
+```bash
+# 1. 命令行对话（多轮、有记忆）
+.venv/Scripts/python.exe cli.py [会话名]
+#    会话内：/state /new /listdoc /deldoc
+
+# 2. 图形界面 —— 把一段聊天记录存成 QA 文档
+.venv/Scripts/python.exe gui.py        # http://127.0.0.1:7860
+#    选会话 → 选起止消息 → 生成草稿 → 保存入库
+#    存进去的 QA 文档和它当时引用的原始文档建边（机制③）
+```
+
+📖 设计与取舍见 [`docs/DAY3_SPEC.md`](docs/DAY3_SPEC.md)（子 agent / 文档图 / 上下文压缩）
+和 [`docs/DAY4_QA.md`](docs/DAY4_QA.md)（QA 文档 / 图形界面）。
+
 ## 环境自检脚本
 
 | 脚本 | 验证什么 |

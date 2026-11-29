@@ -36,7 +36,9 @@ DocMind CLI —— 输入问题开始对话
   /new      换一个会话 id（清空上下文）
   /listdoc  列出所有已入库的文档
   /deldoc   删除一篇文档（/deldoc <doc_id 或标题>）
-  exit      退出"""
+  exit      退出
+
+提示：python gui.py 可以把一段聊天记录存成 QA 文档（检索得到、还能建边）"""
 
 
 def _fmt_docs(docs: list[dict]) -> str:

@@ -90,6 +90,9 @@ def rag_search(state: DocState) -> dict:
         query=query,
         hits=len(hits),
         best_score=max((h.get("score") or 0.0 for h in hits), default=0.0),
+        # ⚠️ doc_ids 必须记下来 —— 机制③（qa 建边）要知道"这轮问答
+        #    涉及了哪些原始文档"，事后没法从 state 反推（state 跨轮会重置）。
+        doc_ids=sorted({h.get("doc_id", "") for h in hits if h.get("doc_id")}),
     )
 
     return {"hits": hits, "doc_sources": sources}
@@ -205,6 +208,8 @@ def graph_search(
         docs=len(new_docs),
         hits=len(graph_hits),
         top_docs=new_docs[:3],
+        # ⚠️ 同上：图搜索命中的文档也要记下来（qa 建边要用）
+        doc_ids=sorted({h.get("doc_id", "") for h in graph_hits if h.get("doc_id")}),
     )
 
     return {
