@@ -353,14 +353,29 @@ def build_ui():
 
 
 def main() -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="DocMind 图形界面")
+    ap.add_argument(
+        "--port",
+        type=int,
+        default=int(os.getenv("GRADIO_SERVER_PORT", "7860")),
+        help="端口（默认 7860，也可用环境变量 GRADIO_SERVER_PORT）",
+    )
+    ap.add_argument(
+        "--host",
+        default=os.getenv("GRADIO_SERVER_NAME", "127.0.0.1"),
+        help="监听地址（默认只听本机；改成 0.0.0.0 可让局域网访问）",
+    )
+    args = ap.parse_args()
+
     print(f"文档目录：{config.DOCUMENTS_DIR}")
     print(f"QA 目录  ：{config.QA_DIR}")
     demo = build_ui()
-    port = int(os.getenv("GRADIO_SERVER_PORT", "7860"))
     # ⚠️ Gradio 6：theme / css 是 launch() 的参数，不是 Blocks() 的
     demo.launch(
-        server_name="127.0.0.1",
-        server_port=port,
+        server_name=args.host,
+        server_port=args.port,
         theme=ui_theme.build_theme(),
         css=ui_theme.css(),
     )

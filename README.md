@@ -57,7 +57,8 @@ cp .env.example .env   # 填 DEEPSEEK_API_KEY / TAVILY_API_KEY
 #    会话内：/state /new /listdoc /deldoc /rebuild
 
 # 2. 图形界面
-.venv\Scripts\python.exe gui.py        # http://127.0.0.1:7860
+.venv\Scripts\python.exe gui.py               # 默认 http://127.0.0.1:7860
+.venv\Scripts\python.exe gui.py --port 8080   # 换端口（--host 0.0.0.0 可让局域网访问）
 #    一个对话框 + 三个按钮：📎 上传文件 · 💾 保存对话记录 · 发送
 #    勾选对话记录（可多选）→ 保存成一篇可检索的文档（机制③）
 #    其他功能在对话框里用命令：/listdoc /deldoc /rebuild /state /new
