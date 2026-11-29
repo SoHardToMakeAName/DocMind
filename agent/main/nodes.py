@@ -385,21 +385,10 @@ def model(state: DocMindState, llm: Any) -> dict:
         sources=len(state.get("sources", [])),
     )
 
-    # ── 提醒主人：这轮问答可以存成文档 ──
-    #    ⚠️ 只在【引用了本地文档】时提醒 —— 没引用就没东西可存，
-    #       每次都提醒会变成噪音。
-    #    存成文档之后，主人的提问方式（口语化、带上下文）就变成了可召回的知识，
-    #    而且这篇 QA 会和它引用的原始文档建边（机制③）。
-    if config.QA_SAVE_HINT and any(
-        s.get("kind") == "document" for s in state.get("sources", [])
-    ):
-        ai_msg = AIMessage(
-            content=f"{answer}\n\n---\n"
-            f"💡 如果这轮问答帮到你了，可以在 QA 文档界面"
-            f"（`python gui.py`）里把它存成文档 —— "
-            f"存完之后，你的提问方式本身就成了可检索的知识。",
-            id=ai_msg.id,
-        )
+    # ── 提醒主人"可以把这轮存成文档" ──
+    #    ⚠️ 这句话是【模型自己加】的（见 MODEL_PROMPT）——
+    #       它判断"这轮对话是不是告一段落了"，比程序判断准。
+    #       程序只知道"这轮有没有引用"，不知道"用户是不是要换话题了"。
 
     return {"messages": [ai_msg]}
 

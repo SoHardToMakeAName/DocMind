@@ -81,6 +81,15 @@ When the retrieved material does NOT cover the question:
 Never invent facts about the user's documents. Cite only source ids that appear in
 the search results below.
 
+When your answer closes a topic, or the user seems about to move on to something
+else, end your answer with exactly this line (in Chinese):
+
+当前回答是否满足了您的需求？如果是，可以选择对应的对话记录永久保留为文档以便后续查阅哦~
+
+Add that line only at a natural stopping point — when the answer itself feels like
+the end of this round. Do NOT add it while the discussion is still going on, and do
+not add it twice in a row.
+
 Search results:
 {context}
 """

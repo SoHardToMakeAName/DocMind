@@ -1,13 +1,11 @@
 """命令行入口 —— 最小 agent 的交互式 REPL。
 
-用法：
-    python -m agent.cli              # 默认会话 id = cli
-    python -m agent.cli my-session   # 指定会话 id（换 id = 开新会话）
+用法（cmd 里注意用反斜杠）：
+    .venv\\Scripts\\python.exe cli.py              # 默认会话 id = cli
+    .venv\\Scripts\\python.exe cli.py my-session   # 指定会话 id
 
-会话内的命令：
-    /state   打印当前状态摘要
-    /new     换一个会话 id（清空上下文）
-    exit / quit / q   退出
+会话内的命令（在对话框里直接打，和 GUI 完全一样）：
+    /listdoc   /deldoc   /rebuild   /state   /new
 
 参考：deep-search-pro 的 CLI/REPL 形态、emotional-companion 的 src/index.ts REPL
 """
@@ -16,9 +14,7 @@ from __future__ import annotations
 import sys
 
 import chat_core
-
-# ⚠️ 以前这里直接 import 了 langchain 的消息类型和 Command，
-#    现在对话逻辑统一在 chat_core.py 里 —— 这个文件只剩"打印"的事。
+import commands
 
 # Windows 控制台默认 GBK：
 #   · stdout 用 GBK → 打印 emoji 报 UnicodeEncodeError
@@ -32,129 +28,14 @@ for _s in (sys.stdin, sys.stdout, sys.stderr):
 
 BANNER = """\
 DocMind CLI —— 输入问题开始对话
-  /state    打印当前状态摘要
-  /new      换一个会话 id（清空上下文）
   /listdoc  列出所有已入库的文档
   /deldoc   删除一篇文档（/deldoc <doc_id 或标题>）
   /rebuild  全量重建文档关系图（增量之外的"刷新陈旧边"）
+  /state    打印当前状态摘要
+  /new      换一个会话 id（清空上下文）
   exit      退出
 
-提示：python gui.py 可以把一段聊天记录存成 QA 文档（检索得到、还能建边）"""
-
-
-def _fmt_docs(docs: list[dict]) -> str:
-    """把文档列表格式化成人能看的表格。"""
-    if not docs:
-        return "   （没有已入库的文档）"
-
-    lines = []
-    for d in docs:
-        tags = ",".join(d.get("tags") or []) or "-"
-        lines.append(
-            f"   {d['doc_id']}  {d['title'][:26]:<28} {d['format']:<4} "
-            f"{d['char_len']:>7}字  父{d['n_parents']:>3}/子{d['n_children']:>4}  "
-            f"度{d['degree']:>2}  tag[{tags}]"
-        )
-    lines.append(f"   共 {len(docs)} 篇")
-    return "\n".join(lines)
-
-
-def _cmd_listdoc() -> None:
-    from retrieval.backend import list_documents
-
-    print("\n📚 已入库文档：")
-    print(_fmt_docs(list_documents()))
-
-
-def _cmd_deldoc(arg: str) -> None:
-    """删除一篇文档。
-
-    ⚠️ 删之前先确认 —— 这是不可逆操作。
-    """
-    from retrieval.backend import delete_document, list_documents
-    from retrieval.registry import DocRegistry
-
-    arg = (arg or "").strip()
-    if not arg:
-        print("   用法：/deldoc <doc_id 或标题>")
-        return
-
-    # doc_id 优先；找不到就按标题找
-    registry = DocRegistry()
-    doc_id = registry.find_by_path(arg) or registry.find_by_title(arg)
-    if not doc_id:
-        candidates = [
-            d for d in list_documents()
-            if arg.lower() in d["title"].lower() or arg.lower() in d["doc_id"].lower()
-        ]
-        if len(candidates) == 1:
-            doc_id = candidates[0]["doc_id"]
-        elif len(candidates) > 1:
-            print(f"   「{arg}」匹配到多篇，请指定 doc_id：")
-            for c in candidates:
-                print(f"      {c['doc_id']}  {c['title']}")
-            return
-        else:
-            print(f"   找不到「{arg}」。用 /listdoc 看现有文档。")
-            return
-
-    row = registry.get(doc_id) or {}
-    title = row.get("title", "?")
-    confirm = input(f"   确认删除「{title}」({doc_id})？输入 y 确认: ").strip().lower()
-    if confirm not in ("y", "yes"):
-        print("   已取消")
-        return
-
-    result = delete_document(doc_id)
-    if result["ok"]:
-        removed = result["removed"]
-        print(
-            f"   ✅ 已删除「{title}」"
-            f"（注册表{'✓' if removed['registry'] else '✗'} "
-            f"父块{'✓' if removed['parent_store'] else '✗'} "
-            f"向量{'✓' if removed['vectors'] else '✗'} "
-            f"边 {removed['edges']} 条）"
-        )
-        if result.get("error"):
-            print(f"   ⚠️ {result['error']}")
-    else:
-        print(f"   ❌ 删除失败：{result.get('error')}")
-
-
-def _cmd_rebuild() -> None:
-    """全量重建文档关系图。
-
-    ⚠️ 平时【不需要】做这件事：
-       新上传文档时是增量建边的（只跑新文档自己的 tag，1~3 秒）。
-       全量重建是 O(tag 数) 次「检索 + rerank」，
-       文档多了会到几十分钟 —— 所以只在"边旧了"或者刚改完 tag 时做。
-    """
-    import config as _config
-    from retrieval.doc_graph import build_edges, get_graph
-    from retrieval.registry import DocRegistry
-
-    print("   正在全量重建文档关系图（tag 语义边要检索 + rerank，要等一会儿）…")
-    try:
-        stats = build_edges(
-            DocRegistry(), get_graph(), _config.DOCUMENTS_DIR, semantic=True
-        )
-    except Exception as exc:  # noqa: BLE001
-        print(f"   ❌ 重建失败：{type(exc).__name__}: {exc}")
-        return
-    print(
-        f"   ✅ 显式引用 {stats['link']} · tag语义边 {stats['sem']} · qa关联 {stats['qa']}"
-    )
-
-
-def _print_state(graph, cfg) -> None:
-    """打印状态摘要。"""
-    state = graph.get_state(cfg)
-    print(f"   thread_id : {cfg['configurable']['thread_id']}")
-    print(f"   挂起的节点 : {state.next or '（无）'}")
-    print(f"   消息条数   : {len(state.values.get('messages', []))}")
-    print(f"   action     : {state.values.get('action')}")
-    print(f"   search_count: {state.values.get('search_count')}")
-    print(f"   sources    : {[s.get('source_id') for s in state.values.get('sources', [])]}")
+提示：python gui.py 是同一套逻辑的图形界面"""
 
 
 def main() -> int:
@@ -165,7 +46,6 @@ def main() -> int:
 
     # ⚠️ 对话逻辑在 chat_core.stream() —— GUI 和 CLI 走的是【同一条路】。
     #    这里只是"把它打印出来"的薄适配器（DEVELOPMENT_PLAN §7.4）。
-    #    早期两边各写一套 → 行为慢慢分叉（"GUI 里能问，CLI 里不行"）。
     graph = chat_core.get_graph()
 
     while True:
@@ -181,26 +61,21 @@ def main() -> int:
         if user.lower() in ("exit", "quit", "q"):
             break
 
-        if user == "/state":
-            _print_state(graph, cfg)
-            continue
-
-        if user == "/listdoc":
-            _cmd_listdoc()
-            continue
-
-        if user.startswith("/deldoc"):
-            _cmd_deldoc(user[len("/deldoc"):].strip())
-            continue
-
-        if user.startswith("/rebuild"):
-            _cmd_rebuild()
-            continue
-
-        if user == "/new":
-            thread_id = chat_core.new_thread_id("cli")
-            cfg = {"configurable": {"thread_id": thread_id}}
-            print(f"   已切换到新会话：{thread_id}")
+        # ── 命令 ──
+        if user.startswith("/"):
+            out = commands.run(user, graph=graph, cfg=cfg)
+            if out == "__NEW_SESSION__":
+                thread_id = chat_core.new_thread_id("cli")
+                cfg = {"configurable": {"thread_id": thread_id}}
+                print(f"   已切换到新会话：{thread_id}")
+                continue
+            if out and user.startswith("/deldoc") and "确认" in out:
+                # 不可逆操作 → 在终端里再确认一次
+                confirm = input("   输入 y 确认: ").strip().lower()
+                if confirm in ("y", "yes"):
+                    arg = user[len("/deldoc"):].strip()
+                    out = commands.cmd_deldoc(arg, confirmed=True)
+            print(f"\n{out}")
             continue
 
         # ── 跑一轮对话 ──
@@ -218,9 +93,6 @@ def main() -> int:
                     print(f"          {s.get('id')}: {s.get('title', '')} {path}".rstrip())
             elif kind == "error":
                 print(f"   ❌ {ev.get('content')}")
-
-    print("再见 🐾")
-    return 0
 
     print("再见 🐾")
     return 0
