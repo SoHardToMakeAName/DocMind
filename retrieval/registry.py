@@ -121,11 +121,7 @@ class DocRegistry:
             self._conn.commit()
 
     def update_summary(self, doc_id: str, summary: str) -> None:
-        """只改摘要（不动内容、不重新切分、不重新向量化）。
-
-        ⚠️ 摘要变了需要重新 embedding（见 retrieval/doc_summary_store.py），
-           但【不需要】重新切分 —— 切分只跟正文有关。
-        """
+        """只改摘要（不动内容、不重新切分、不重新向量化）。"""
         with self._lock:
             self._conn.execute(
                 "UPDATE documents SET summary = ? WHERE doc_id = ?",

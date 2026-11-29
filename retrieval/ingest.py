@@ -117,12 +117,19 @@ def ingest_directory(
         try:
             from retrieval.doc_graph import build_edges, get_graph
 
-            stats = build_edges(registry, get_graph(), documents_dir)
+            # ⚠️ 语义边要【检索】才能建（tag 当 query 检索 + rerank），
+            #    所以没加载向量模型时建不了 —— 只建显式链接边。
+            semantic = store is not None
+            stats = build_edges(
+                registry, get_graph(), documents_dir, semantic=semantic
+            )
             if verbose:
                 print(
-                    f"  图：显式引用 {stats['link']} · 相同tag {stats['tag']} · "
+                    f"  图：显式引用 {stats['link']} · tag语义边 {stats['sem']} · "
                     f"qa关联 {stats['qa']}"
                 )
+                if not semantic:
+                    print("    （未加载向量模型，语义边跳过）")
         except Exception as exc:  # noqa: BLE001 —— 建边失败不该让入库失败
             if verbose:
                 print(f"  ⚠️ 建边失败：{exc}")

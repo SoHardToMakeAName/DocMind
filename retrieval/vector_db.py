@@ -314,10 +314,15 @@ class VectorStore:
         limit: int = 20,
         alpha: float = 0.5,
         rrf_k: int = 60,
+        sparse: bool = True,
     ) -> list[dict]:
         """混合检索：dense + sparse 两路各自检索，用 RRF 融合。
 
         alpha 是 dense 的权重（0 = 纯 BM25，1 = 纯向量）。
+
+        sparse=False 时【完全跳过稀疏路】—— 用来做"纯 dense"的对照实验。
+        ⚠️ 不能靠 alpha=1.0 来实现纯 dense：sparse 路的权重虽然变成 0，
+           但它的 hits 仍然会进 fused dict，在 limit 边界上挤掉 dense 的结果。
 
         为什么不直接用 qdrant 的 prefetch 混合：那个 API 的版本差异大，
         自己融合更可控，也能把两路的原始排名记下来（Day 6 评测要看）。
@@ -335,15 +340,18 @@ class VectorStore:
 
         # ── sparse 路 ──
         sparse_hits = []
-        sparse = self.embedder.embed_sparse([query])
-        if sparse and sparse[0][0]:
-            sparse_hits = self._client.query_points(
-                collection_name=self.collection,
-                query=SparseVector(indices=sparse[0][0], values=sparse[0][1]),
-                using="sparse",
-                limit=limit,
-                with_payload=True,
-            ).points
+        if sparse:
+            sparse_vec = self.embedder.embed_sparse([query])
+            if sparse_vec and sparse_vec[0][0]:
+                sparse_hits = self._client.query_points(
+                    collection_name=self.collection,
+                    query=SparseVector(
+                        indices=sparse_vec[0][0], values=sparse_vec[0][1]
+                    ),
+                    using="sparse",
+                    limit=limit,
+                    with_payload=True,
+                ).points
 
         # ── RRF 融合 ──
         fused: dict[int, dict] = {}

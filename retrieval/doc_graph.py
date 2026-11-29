@@ -72,9 +72,22 @@ CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst);
 KIND_LINK = "link"
 """机制① 显式引用"""
 KIND_TAG = "tag"
-"""机制② 相同 tag"""
+"""机制② 相同 tag（人工标签直接连的边）。
+
+⚠️ 【已弃用】—— 同 tag 两两建边会成团（实测 16 篇同 tag → 120 条边
+   → PPR 组内分数完全相等 → top-k 切分变成任意的）。
+   现在 tag 只当【检索种子】，边由语义决定（见 KIND_SEM）。
+   这个常量保留，是为了将来做对照实验。
+"""
 KIND_QA = "qa"
 """机制③ qa 关联"""
+KIND_SEM = "sem"
+"""机制④ tag 语义边 —— tag 只当检索种子，连不连得上由内容决定。
+
+⚠️ 和 KIND_TAG 的区别：
+    KIND_TAG 是"都打了这个标签"（1 bit 信息，会成团）
+    KIND_SEM 是"检索+rerank 判定确实相关"（有区分度）
+"""
 
 
 class DocGraph:
@@ -117,6 +130,10 @@ class DocGraph:
                 cur = self._conn.execute("DELETE FROM edges WHERE kind = ?", (kind,))
             self._conn.commit()
             return cur.rowcount
+
+    def clear_kind(self, kind: str) -> int:
+        """只清某一种边（重建语义边时用，不影响显式链接和 qa 边）。"""
+        return self.clear(kind)
 
     def remove_doc(self, doc_id: str) -> int:
         """删掉一篇文档的所有边（删除文档时调用）。"""
@@ -175,15 +192,22 @@ def build_edges(
     registry,
     graph: DocGraph,
     documents_dir: Path | None = None,
+    semantic: bool = True,
 ) -> dict:
-    """按三种机制重建图。返回统计。
+    """重建图。返回统计。
 
     ⚠️ 这是【全量重建】：先清空再重算。
-       理由 —— 三种边都依赖全局（tag 边要看所有文档、显式链接要按文件名匹配），
+       理由 —— 边都依赖全局（显式链接要按文件名匹配、
+       语义边要看所有 tag 的检索结果），
        增量维护的 bug 面积远大于重建的成本（32 篇文档 = 毫秒级）。
 
     ⚠️ 机制① 只扫 md / txt。PDF 是二进制，正则扫 [[ ]] 会匹配到二进制垃圾
        （实测踩过：10 篇 PDF 全部误命中）。PDF 之间要建边得走别的路子。
+
+    ⚠️ 机制②（tag）不再是"同 tag 直接连边"——
+       那样会成团（实测 16 篇同 tag → 120 条边 → PPR 分数全相等，
+       top-k 切分变成任意的）。
+       现在 tag 只当【检索种子】，连不连得上由内容决定（见 semantic_edges.py）。
     """
     documents_dir = Path(documents_dir or config.DOCUMENTS_DIR)
     docs = registry.list_all()
@@ -198,7 +222,7 @@ def build_edges(
         d["title"].removesuffix(Path(d["path"]).suffix): d["doc_id"] for d in docs
     }
 
-    stats = {"link": 0, "tag": 0, "qa": 0}
+    stats = {"link": 0, "sem": 0, "qa": 0}
 
     # ── 机制① 显式引用 ──
     for d in docs:
@@ -221,16 +245,12 @@ def build_edges(
             if target and graph.add_edge(d["doc_id"], target, KIND_LINK):
                 stats["link"] += 1
 
-    # ── 机制② 相同 tag ──
-    tag_map: dict[str, list[str]] = {}
-    for d in docs:
-        for tag in json.loads(d.get("tags_json") or "[]"):
-            tag_map.setdefault(tag, []).append(d["doc_id"])
-    for ids in tag_map.values():
-        for i in range(len(ids)):
-            for j in range(i + 1, len(ids)):
-                if graph.add_edge(ids[i], ids[j], KIND_TAG):
-                    stats["tag"] += 1
+    # ── 机制② tag 语义边（tag 只当检索种子）──
+    if semantic:
+        from retrieval.semantic_edges import TagEdgeBuilder
+
+        result = TagEdgeBuilder(registry, graph).build(verbose=False)
+        stats["sem"] = result["stats"]["edges"]
 
     # ── 机制③ qa 关联 ──
     #    qa 文档是"用户把一段问答存成文档"产生的，它和那轮问答检索到的

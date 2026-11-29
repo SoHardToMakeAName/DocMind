@@ -79,6 +79,26 @@ GRAPH_MAX_DOCS = 10
 GRAPH_MAX_HITS = 5
 """图搜索在新文档内部最多召回几个父块。"""
 
+SEM_RECALL_K = 50
+"""tag 语义建边时，每个 tag 召回多少 chunk（rerank 之前）。"""
+
+SEM_MIN_TAG_SCORE = 0.3
+"""tag 最高分低于这个值 → 跳过这个 tag，不建边。
+
+⚠️ 这是一道【门槛】，不是排序规则：
+   有些 tag 太抽象（例："权力" 最高分只有 0.064），rerank 根本匹配不上
+   —— 这种 tag 建出来的边全是噪声。
+   具体概念的 tag（多模态 0.943 / 极权主义 0.961）才建得出好边。
+"""
+
+SEM_DOC_SCORE_THRESHOLD = 0.1
+"""doc 分低于这个值 → 不建边。
+
+doc 分 = 该 doc 在【Otsu 阈值之上】的 chunk 的平均分。
+所以它天然低于 chunk 分 —— 一个 doc 只有一个 0.2 的 chunk 过线，
+doc 分就是 0.2；一个 doc 有 5 个 0.05 的 chunk 过线，doc 分是 0.05。
+"""
+
 PPR_ALPHA = 0.85
 """PPR 的重启概率。0.85 = PageRank 常用值，保守 —— anchor 质量高，值得信任。"""
 
