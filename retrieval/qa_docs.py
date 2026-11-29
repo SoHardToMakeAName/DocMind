@@ -435,6 +435,11 @@ def _ingest_one_file(path: Path) -> str | None:
     if result.error:
         raise RuntimeError(result.error)
 
-    return registry.find_by_path(
-        str(path.relative_to(config.DOCUMENTS_DIR)).replace("\\", "/")
-    )
+    # ⚠️ 注册表里存的是"相对 documents 的路径"。
+    #    万一 QA 目录不在 documents 下（改了 QA_DIR 环境变量），
+    #    relative_to 会抛 ValueError —— 退化成只记文件名，别让整条链路崩。
+    try:
+        rel = str(path.relative_to(config.DOCUMENTS_DIR)).replace("\\", "/")
+    except ValueError:
+        rel = path.name
+    return registry.find_by_path(rel)

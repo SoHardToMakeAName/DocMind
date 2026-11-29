@@ -20,6 +20,7 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 for _s in (sys.stdout, sys.stderr):
@@ -47,18 +48,27 @@ from retrieval.qa_docs import (  # noqa: E402
 # ═══════════════════════════════════════════════════════════
 # 对话
 # ═══════════════════════════════════════════════════════════
-def _pick_choices(history: list[dict]) -> list[tuple[str, int]]:
-    """给"要保留哪些记录"的多选框生成选项。
+def _decorate(messages: list[dict], selected: list[int]) -> list[dict]:
+    """给每条消息加上"⭐ 保留"选项 —— 用户直接在【对话里】勾选。
 
-    ⚠️ 像微信的"多选聊天信息"：每条消息一行，勾几个就留几个。
+    ⚠️ 为什么用 Gradio 的 message options：
+       Chatbot 的每条消息可以带 options（可点的选项），
+       点它会触发 option_select 事件（带 message index 和 option value）——
+       这就是"微信式多选聊天信息"的正解：
+       选项就长在消息旁边，不用另开一个列表。
+
+    ⚠️ 决策痕迹那种折叠消息（带 metadata 的）不给选项 ——
+       那是过程，不是对话内容，存进文档没意义。
     """
     out = []
-    for i, m in enumerate(history or []):
-        role = "用户" if m.get("role") == "user" else "助手"
-        text = (m.get("content") or "").replace("\n", " ")
-        if m.get("metadata"):
-            text = f"（{m['metadata'].get('title', '细节')}）"
-        out.append((f"#{i} {role}：{text[:48]}", i))
+    sel = set(selected or [])
+    for i, m in enumerate(messages or []):
+        m = dict(m)
+        if not m.get("metadata") and (m.get("content") or "").strip():
+            m["options"] = [
+                {"value": str(i), "label": "✅ 已选" if i in sel else "⭐ 保留"}
+            ]
+        out.append(m)
     return out
 
 
@@ -69,9 +79,10 @@ def respond(text, history, thread_id, selected):
        Gradio 的 Chatbot 不接受"追加"，只接受"整个列表"。
     """
     history = list(history or [])
+    selected = list(selected or [])
 
     if not text or not text.strip():
-        yield history, "", history, thread_id, gr.update(choices=_pick_choices(history))
+        yield _decorate(history, selected), "", history, thread_id, selected
         return
 
     if not thread_id:
@@ -87,27 +98,28 @@ def respond(text, history, thread_id, selected):
         if out == "__NEW_SESSION__":
             thread_id = chat_core.new_thread_id()
             history = []
-            yield (
-                history,
-                "",
-                history,
-                thread_id,
-                gr.update(choices=[], value=[]),
-            )
+            selected = []
+            yield _decorate(history, selected), "", history, thread_id, selected
             return
         history.append({"role": "assistant", "content": out or "（命令没有输出）"})
-        yield history, "", history, thread_id, gr.update(choices=_pick_choices(history))
+        yield _decorate(history, selected), "", history, thread_id, selected
         return
 
     history.append({"role": "user", "content": text})
-    yield history, "", history, thread_id, gr.update(choices=_pick_choices(history))
+    yield _decorate(history, selected), "", history, thread_id, selected
 
+    last_answer = ""
     for ev in chat_core.stream(text, thread_id):
         kind = ev.get("kind")
         if kind == "user":
             continue
         if kind == "answer":
-            history.append({"role": "assistant", "content": ev.get("content", "")})
+            full = ev.get("content", "")
+            last_answer = full  # 完整答案（解析"用到的资料"清单用）
+            # 展示时把清单去掉 —— 它单独渲染成来源块
+            history.append(
+                {"role": "assistant", "content": _strip_used_section(full)}
+            )
         elif kind == "metadata":
             history.append(
                 {
@@ -115,35 +127,147 @@ def respond(text, history, thread_id, selected):
                     "content": "",
                     "metadata": {
                         "title": ev.get("title", "细节"),
+                        # ⚠️ log 才是折叠块里【显示出来的那行字】——
+                        #    没有它，折叠块只有标题，看起来就是"空的"。
+                        "log": ev.get("log", ""),
                         "duration": ev.get("duration"),
+                        "status": "done",
                     },
                 }
             )
         elif kind == "sources":
-            block = _sources_block(ev.get("items", []))
+            block = _sources_block(ev.get("items", []), last_answer)
             if block:
                 history.append({"role": "assistant", "content": block})
         elif kind == "error":
             history.append(
                 {"role": "assistant", "content": f"❌ 出错了：{ev.get('content')}"}
             )
-        yield history, "", history, thread_id, gr.update(choices=_pick_choices(history))
+        yield _decorate(history, selected), "", history, thread_id, selected
 
-    yield history, "", history, thread_id, gr.update(choices=_pick_choices(history))
+    yield _decorate(history, selected), "", history, thread_id, selected
 
 
-def _sources_block(items: list[dict]) -> str:
-    """把来源拼成一个 markdown 块。"""
+def toggle_select(sel, history, selected):
+    """点消息旁边的 ⭐ → 选中/取消选中这条记录。
+
+    ⚠️ 点击选项会把选项文字填进输入框（Gradio 的"建议回复"行为），
+       所以这里顺手把输入框清空。
+    """
+    try:
+        idx = int(sel.value)
+    except (TypeError, ValueError):
+        idx = -1
+
+    selected = list(selected or [])
+    if idx >= 0:
+        if idx in selected:
+            selected.remove(idx)
+        else:
+            selected.append(idx)
+        selected = sorted(selected)
+
+    history = list(history or [])
+    return _decorate(history, selected), history, selected, ""
+
+
+USED_SECTION = "## 用到的资料"
+"""答案里"引用清单"小节的标题。
+
+⚠️ 这是【prompt 和程序之间的契约】：
+   格式由 agent/main/prompts.py 的 MODEL_PROMPT 定义（让 LLM 自己输出），
+   程序只负责读这个清单 —— 【不去猜正文里的行内标记】。
+   早前的做法是在程序里硬匹配 "[[S1]]"，那是把 prompt 的格式又抄了一遍：
+   模型换个写法（[S1]、（S1））过滤就静默失效，
+   34 篇检索结果又全被当成"引用"列出来。
+"""
+
+
+def _parse_used_sources(answer: str) -> list[str]:
+    """从答案里读出"用到的资料"清单。
+
+    格式是 prompt 定的（## 用到的资料 + "- S1"），这里只负责读。
+    """
+    if not answer or USED_SECTION not in answer:
+        return []
+    tail = answer.split(USED_SECTION, 1)[1]
+    ids = []
+    for line in tail.splitlines():
+        line = line.strip()
+        if not line.startswith("-"):
+            if ids:  # 清单结束了
+                break
+            continue
+        sid = line.lstrip("-").strip().strip("`")
+        if sid and sid not in ids:
+            ids.append(sid)
+    return ids
+
+
+def _strip_used_section(answer: str) -> str:
+    """从【展示用】的答案里去掉"用到的资料"清单。
+
+    ⚠️ 清单单独渲染成来源块（带标题、路径、片段），
+       留在正文里就是重复一遍。
+       只删清单那几行，别的（结尾那句提醒）都留着。
+    """
+    if USED_SECTION not in answer:
+        return answer
+    head, tail = answer.split(USED_SECTION, 1)
+    kept = [
+        ln
+        for ln in tail.splitlines()
+        if ln.strip() and not ln.strip().startswith("-")
+    ]
+    out = head.rstrip()
+    if kept:
+        out += "\n\n" + "\n".join(kept).strip()
+    return out
+
+
+def _sources_block(items: list[dict], answer: str = "") -> str:
+    """把来源拼成一个 markdown 块。
+
+    ⚠️ 【只列 LLM 自己声明"用到"的那些】——
+       检索一次会召回十几篇文档，但答案通常只用得上三五篇。
+       把 34 篇全列成"引用来源"是误导：
+       主人会以为答案全都基于这 34 篇。
+
+    ⚠️ 用的是 prompt 约定的"## 用到的资料"清单，不是程序去猜行内标记
+       （见 USED_SECTION 的说明）。
+    """
     if not items:
         return ""
-    lines = ["**📎 引用来源**"]
-    for s in items:
-        head = f"- `{s['id']}` **{s['title']}**"
+
+    used_ids = _parse_used_sources(answer)
+    by_id = {s.get("id"): s for s in items}
+
+    if used_ids:
+        used = [by_id[i] for i in used_ids if i in by_id]
+        lines = ["**📎 用到的资料**"]
+        for s in used:
+            head = f"- `{s['id']}` **{s['title']}**"
+            if s.get("path"):
+                head += f" · `{s['path']}`"
+            lines.append(head)
+            if s.get("snippet"):
+                lines.append(f"  > {s['snippet'].replace(chr(10), ' ')[:100]}…")
+        rest = len(items) - len(used)
+        if rest > 0:
+            lines.append(f"\n<sub>（本次检索到 {len(items)} 篇材料，其中 {len(used)} 篇被引用）</sub>")
+        return "\n".join(lines)
+
+    # ── 兜底：模型没给清单 ──
+    #    诚实一点：标成"检索到的材料"，不声称是引用
+    lines = [f"**📚 本次检索到的材料（{len(items)} 篇）**"]
+    for s in items[:10]:
+        head = f"- `{s['id']}` {s['title']}"
         if s.get("path"):
             head += f" · `{s['path']}`"
         lines.append(head)
-        if s.get("snippet"):
-            lines.append(f"  > {s['snippet'].replace(chr(10), ' ')[:100]}…")
+    if len(items) > 10:
+        lines.append(f"<sub>…还有 {len(items) - 10} 篇</sub>")
+    lines.append("\n<sub>（答案里没有「用到的资料」清单，所以只列检索结果，不声称被引用）</sub>")
     return "\n".join(lines)
 
 
@@ -207,7 +331,13 @@ def do_save_records(history, thread_id, selected, title_in):
     selected = [int(i) for i in (selected or [])]
 
     if not selected:
-        return gr.update(value="❌ 先在上面勾选要保留的对话记录（可以多选）", visible=True), ""
+        return (
+            gr.update(
+                value="❌ 先在对话里点消息旁的 ⭐ 选中要保留的记录（可以多选）",
+                visible=True,
+            ),
+            "",
+        )
     selected.sort()
 
     picked = [history[i] for i in selected if 0 <= i < len(history)]
@@ -269,12 +399,14 @@ def build_ui():
     with gr.Blocks(title="DocMind") as demo:
         history = gr.State([])
         thread_id = gr.State("")
+        selected = gr.State([])
+        """被勾选（要保留）的消息下标。"""
 
         gr.Markdown(
             """
 <div id="docmind-header">
   <h1>DocMind · 个人文档助手</h1>
-  <p>本地文档检索 + 联网搜索 + 文档关系图　|　勾选对话记录可存成文档　|　命令：/listdoc /deldoc /rebuild /state /new</p>
+  <p>本地文档检索 + 联网搜索 + 文档关系图　|　点消息旁的 ⭐ 选中它，再点「💾 保存对话记录」　|　命令：/listdoc /deldoc /rebuild /state /new</p>
 </div>
 """,
             elem_id="docmind-header-wrap",
@@ -285,16 +417,6 @@ def build_ui():
             label="对话",
             placeholder="问点你文档里的东西吧……（回车发送；命令用 / 开头）",
             elem_id="docmind-chat",
-        )
-
-        # ── 勾选要保留的对话记录（微信式多选）──
-        picker = gr.CheckboxGroup(
-            label="勾选要保留的对话记录（可多选）",
-            choices=[],
-            value=[],
-            interactive=True,
-            show_select_all=True,
-            elem_id="docmind-picker",
         )
 
         with gr.Row():
@@ -332,24 +454,54 @@ def build_ui():
         # ── 事件 ──
         send.click(
             respond,
-            inputs=[msg, history, thread_id, picker],
-            outputs=[chat, msg, history, thread_id, picker],
+            inputs=[msg, history, thread_id, selected],
+            outputs=[chat, msg, history, thread_id, selected],
         )
         msg.submit(
             respond,
-            inputs=[msg, history, thread_id, picker],
-            outputs=[chat, msg, history, thread_id, picker],
+            inputs=[msg, history, thread_id, selected],
+            outputs=[chat, msg, history, thread_id, selected],
+        )
+        # ⭐ 点消息旁边的选项 → 选中/取消选中这条记录
+        chat.option_select(
+            toggle_select,
+            inputs=[chat, history, selected],
+            outputs=[chat, history, selected, msg],
         )
         upload.change(do_upload, inputs=[upload], outputs=[status])
         save_btn.click(
             do_save_records,
-            inputs=[history, thread_id, picker, title_tb],
+            inputs=[history, thread_id, selected, title_tb],
             outputs=[status, title_tb],
         )
 
         demo.load(lambda: chat_core.new_thread_id(), outputs=[thread_id])
 
     return demo
+
+
+def preload_models() -> None:
+    """启动时就把本地模型加载好。
+
+    ⚠️ 为什么要提前加载：
+       嵌入模型（Qwen3-Embedding-0.6B）和 rerank 模型是【懒加载单例】，
+       第一次检索时才加载 —— 于是"用户的第一句话"要等十几秒，
+       看起来像卡住了（其实是在加载模型）。
+       服务启动时加载完，第一句话就是秒回。
+
+    ⚠️ 加载失败不能挡住启动 —— 检索会退化成报错，但界面还能用。
+    """
+    print("预加载本地模型（嵌入 + rerank）…")
+    t0 = time.time()
+    try:
+        from retrieval.backend import get_store
+        from retrieval.rerank import get_reranker
+
+        get_store()      # 嵌入模型 + 向量库
+        get_reranker()   # 精排模型
+        print(f"  ✅ 模型就绪（{time.time() - t0:.1f}s）")
+    except Exception as exc:  # noqa: BLE001
+        print(f"  ⚠️ 模型加载失败：{type(exc).__name__}: {exc}")
 
 
 def main() -> int:
@@ -367,10 +519,19 @@ def main() -> int:
         default=os.getenv("GRADIO_SERVER_NAME", "127.0.0.1"),
         help="监听地址（默认只听本机；改成 0.0.0.0 可让局域网访问）",
     )
+    ap.add_argument(
+        "--no-preload",
+        action="store_true",
+        help="不预加载本地模型（启动快，但第一句话会等模型加载）",
+    )
     args = ap.parse_args()
 
     print(f"文档目录：{config.DOCUMENTS_DIR}")
     print(f"QA 目录  ：{config.QA_DIR}")
+
+    if not args.no_preload:
+        preload_models()
+
     demo = build_ui()
     # ⚠️ Gradio 6：theme / css 是 launch() 的参数，不是 Blocks() 的
     demo.launch(

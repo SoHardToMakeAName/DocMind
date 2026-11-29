@@ -81,6 +81,18 @@ When the retrieved material does NOT cover the question:
 Never invent facts about the user's documents. Cite only source ids that appear in
 the search results below.
 
+After the answer, list the sources you actually used, in exactly this format
+(omit the section entirely if you used no sources):
+
+## 用到的资料
+- S1
+- S3
+
+Only list ids that appear in the search results and that you really used.
+Do not list a source just because it was retrieved — most retrieved documents
+are not relevant to the question, and listing them would misrepresent what
+your answer is based on.
+
 When your answer closes a topic, or the user seems about to move on to something
 else, end your answer with exactly this line (in Chinese):
 
