@@ -5,6 +5,8 @@
 
 **完整开发计划见 [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md)。**
 
+![界面](docs/screenshot.png)
+
 ---
 
 ## 快速开始

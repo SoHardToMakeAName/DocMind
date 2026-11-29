@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -34,6 +35,7 @@ import gradio as gr  # noqa: E402
 import chat_core  # noqa: E402
 import commands  # noqa: E402
 import config  # noqa: E402
+import ui_theme  # noqa: E402
 from retrieval.qa_docs import (  # noqa: E402
     ChatMessage,
     save_qa_doc,
@@ -149,13 +151,17 @@ def _sources_block(items: list[dict]) -> str:
 # 📎 上传文件
 # ═══════════════════════════════════════════════════════════
 def do_upload(file_obj):
-    """选了文件就入库（走普通文档的流水线 + 增量建边）。"""
+    """选了文件就入库（走普通文档的流水线 + 增量建边）。
+
+    ⚠️ 返回 gr.update(visible=...) —— 空的时候整块隐藏，
+       不然页面上会留一个空盒子（还有个小蓝点）。
+    """
     if not file_obj:
-        return ""
+        return gr.update(value="", visible=False)
 
     src = Path(file_obj)
     if not src.exists():
-        return f"❌ 文件不存在：{src}"
+        return gr.update(value=f"❌ 文件不存在：{src}", visible=True)
 
     # 复制进文档库（保持原文件名 → 引用能回溯到主人自己的文件）
     config.DOCUMENTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -177,15 +183,18 @@ def do_upload(file_obj):
             store=get_store(),
         )
     except Exception as exc:  # noqa: BLE001
-        return f"❌ 入库失败：{type(exc).__name__}: {exc}"
+        return gr.update(value=f"❌ 入库失败：{type(exc).__name__}: {exc}", visible=True)
 
     if result.error:
-        return f"❌ {result.error}"
+        return gr.update(value=f"❌ {result.error}", visible=True)
 
-    return (
-        f"✅ 已入库 **{result.title}**（`{result.doc_id}`）\n\n"
-        f"{result.n_sections} 节 → {result.n_parents} 父块 → {result.n_children} 子块，"
-        f"已按它的 tag 建边。现在就能问了。"
+    return gr.update(
+        value=(
+            f"✅ 已入库 **{result.title}**（`{result.doc_id}`）\n\n"
+            f"{result.n_sections} 节 → {result.n_parents} 父块 → "
+            f"{result.n_children} 子块，已按它的 tag 建边。现在就能问了。"
+        ),
+        visible=True,
     )
 
 
@@ -198,12 +207,12 @@ def do_save_records(history, thread_id, selected, title_in):
     selected = [int(i) for i in (selected or [])]
 
     if not selected:
-        return "❌ 先在上面勾选要保留的对话记录（可以多选）", ""
+        return gr.update(value="❌ 先在上面勾选要保留的对话记录（可以多选）", visible=True), ""
     selected.sort()
 
     picked = [history[i] for i in selected if 0 <= i < len(history)]
     if not picked:
-        return "❌ 选中的记录不存在了", ""
+        return gr.update(value="❌ 选中的记录不存在了", visible=True), ""
 
     # 转成 summarize_chat 要的格式
     msgs = [
@@ -241,7 +250,7 @@ def do_save_records(history, thread_id, selected, title_in):
         source_doc_ids=doc_ids,
     )
     if not result.get("ok"):
-        return f"❌ 保存失败：{result.get('error')}", ""
+        return gr.update(value=f"❌ 保存失败：{result.get('error')}", visible=True), ""
 
     report = (
         f"✅ 已保存 **{result['title']}**（`{result['doc_id']}`）\n\n"
@@ -250,7 +259,7 @@ def do_save_records(history, thread_id, selected, title_in):
         + (f"（连向 {len(doc_ids)} 篇原始文档）" if doc_ids else "（没找到原始文档）")
         + "\n\n它现在就是一篇普通文档了 —— 能被检索、被引用。"
     )
-    return report, ""
+    return gr.update(value=report, visible=True), ""
 
 
 # ═══════════════════════════════════════════════════════════
@@ -261,10 +270,21 @@ def build_ui():
         history = gr.State([])
         thread_id = gr.State("")
 
+        gr.Markdown(
+            """
+<div id="docmind-header">
+  <h1>DocMind · 个人文档助手</h1>
+  <p>本地文档检索 + 联网搜索 + 文档关系图　|　勾选对话记录可存成文档　|　命令：/listdoc /deldoc /rebuild /state /new</p>
+</div>
+""",
+            elem_id="docmind-header-wrap",
+        )
+
         chat = gr.Chatbot(
-            height=520,
+            height=540,
             label="对话",
-            placeholder="问点你文档里的东西吧……（命令：/listdoc /deldoc /rebuild /state /new）",
+            placeholder="问点你文档里的东西吧……（回车发送；命令用 / 开头）",
+            elem_id="docmind-chat",
         )
 
         # ── 勾选要保留的对话记录（微信式多选）──
@@ -273,7 +293,18 @@ def build_ui():
             choices=[],
             value=[],
             interactive=True,
+            show_select_all=True,
+            elem_id="docmind-picker",
         )
+
+        with gr.Row():
+            with gr.Column(scale=5):
+                msg = gr.Textbox(
+                    show_label=False,
+                    placeholder="输入问题，回车发送（/listdoc 列文档，/new 开新会话）",
+                    lines=1,
+                )
+            send = gr.Button("发送", variant="primary", scale=1, min_width=90)
 
         with gr.Row():
             upload = gr.File(
@@ -281,25 +312,22 @@ def build_ui():
                 file_types=[".md", ".txt", ".pdf"],
                 type="filepath",
                 scale=1,
+                height=70,
+                elem_id="docmind-upload",
+                show_label=False,
             )
-            with gr.Column(scale=4):
-                msg = gr.Textbox(
-                    label="",
-                    placeholder="输入问题，回车发送（/listdoc 列文档，/new 开新会话）",
-                    scale=5,
+            with gr.Column(scale=2):
+                title_tb = gr.Textbox(
+                    label="💾 保存对话记录时的标题（留空就自动取）",
+                    placeholder="留空 = 自动取第一条用户消息",
+                    show_label=False,
                     lines=1,
                 )
-            send = gr.Button("发送", variant="primary", scale=1)
-
-        with gr.Row():
-            title_tb = gr.Textbox(
-                label="💾 保存对话记录时的标题（留空就自动取）",
-                placeholder="留空 = 自动取第一条用户消息",
-                scale=3,
+            save_btn = gr.Button(
+                "💾 保存对话记录", variant="primary", scale=1, min_width=140
             )
-            save_btn = gr.Button("💾 保存对话记录", variant="primary", scale=1)
 
-        status = gr.Markdown("")
+        status = gr.Markdown("", elem_id="docmind-status", visible=False)
 
         # ── 事件 ──
         send.click(
@@ -328,7 +356,14 @@ def main() -> int:
     print(f"文档目录：{config.DOCUMENTS_DIR}")
     print(f"QA 目录  ：{config.QA_DIR}")
     demo = build_ui()
-    demo.launch(server_name="127.0.0.1", server_port=7860)
+    port = int(os.getenv("GRADIO_SERVER_PORT", "7860"))
+    # ⚠️ Gradio 6：theme / css 是 launch() 的参数，不是 Blocks() 的
+    demo.launch(
+        server_name="127.0.0.1",
+        server_port=port,
+        theme=ui_theme.build_theme(),
+        css=ui_theme.css(),
+    )
     return 0
 
 
