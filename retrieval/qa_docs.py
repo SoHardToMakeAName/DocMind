@@ -273,24 +273,28 @@ def _frontmatter(title: str, tags: list[str], summary: str, thread_id: str) -> s
 def source_doc_ids(
     thread_id: str, user_inputs: list[str], body: str = ""
 ) -> tuple[list[str], list[str]]:
-    """找出"这段问答涉及的原始文档"。
+    """找出"这段问答涉及的原始文档"（兜底路径）。
 
     返回 (doc_ids, 说明文字)。
 
-    两个来源：
-      ① 轨迹（准）：那几轮检索实际命中了哪些文档（signals 的 doc_ids）
-      ② 正文里的标题（兜底）：《…》出现过的文档名 → 注册表反查
+    ⚠️ 【这是兜底，不是首选】——
+       首选是"答案里真正引用过的那几篇"（GUI 用 S 号 → doc_id 精确拿到）。
+       这里的两个来源都偏【召回级】：
+         ① 轨迹：这几轮检索命中了哪些文档（signals 的 doc_ids，按召回顺序）
+         ② 正文里的标题：《…》出现过的文档名 → 注册表反查
 
-    ⚠️ ① 依赖在线埋点 —— 主人升级前的旧对话没有 doc_ids，
-       这时只能靠 ② 兜底。
+    ⚠️ ① 只取前 5 篇：
+       一次检索能召回二三十篇，全连上就成 hub 了 ——
+       PPR 扩散会把这篇 QA 带到一堆没关系的文档上，
+       正是我们一直在治的"噪声边"问题。
     """
     from evolution.signals import get_store
     from retrieval.registry import DocRegistry
 
-    doc_ids: set[str] = set()
+    doc_ids: list[str] = []
     notes: list[str] = []
 
-    # ── ① 轨迹 ──
+    # ── ① 轨迹（按召回顺序，最多 5 篇）──
     store = get_store()
     wanted = {u.strip() for u in user_inputs if u.strip()}
     for turn in store.turns_of_thread(thread_id):
@@ -304,20 +308,21 @@ def source_doc_ids(
             except (TypeError, ValueError):
                 continue
             for d in payload.get("doc_ids") or []:
-                if d:
-                    doc_ids.add(d)
+                if d and d not in doc_ids:
+                    doc_ids.append(d)
 
     if doc_ids:
         notes.append(f"轨迹命中 {len(doc_ids)} 篇原始文档")
+        doc_ids = doc_ids[:5]
 
     # ── ② 正文里的文档标题 ──
     registry = DocRegistry()
     for title in re.findall(r"《([^》]{2,80})》", body or ""):
         doc_id = registry.find_by_title(title)
-        if doc_id:
-            doc_ids.add(doc_id)
+        if doc_id and doc_id not in doc_ids:
+            doc_ids.append(doc_id)
 
-    return sorted(doc_ids), notes
+    return doc_ids, notes
 
 
 def save_qa_doc(

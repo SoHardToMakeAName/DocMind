@@ -72,7 +72,7 @@ def _decorate(messages: list[dict], selected: list[int]) -> list[dict]:
     return out
 
 
-def respond(text, history, thread_id, selected):
+def respond(text, history, thread_id, selected, cited):
     """对话主函数（生成器 —— Gradio 边收边显示）。
 
     ⚠️ 每次 yield 都把【完整的 history】给回去 ——
@@ -80,9 +80,10 @@ def respond(text, history, thread_id, selected):
     """
     history = list(history or [])
     selected = list(selected or [])
+    cited = list(cited or [])
 
     if not text or not text.strip():
-        yield _decorate(history, selected), "", history, thread_id, selected
+        yield _decorate(history, selected), "", history, thread_id, selected, cited
         return
 
     if not thread_id:
@@ -99,14 +100,15 @@ def respond(text, history, thread_id, selected):
             thread_id = chat_core.new_thread_id()
             history = []
             selected = []
-            yield _decorate(history, selected), "", history, thread_id, selected
+            cited = []
+            yield _decorate(history, selected), "", history, thread_id, selected, cited
             return
         history.append({"role": "assistant", "content": out or "（命令没有输出）"})
-        yield _decorate(history, selected), "", history, thread_id, selected
+        yield _decorate(history, selected), "", history, thread_id, selected, cited
         return
 
     history.append({"role": "user", "content": text})
-    yield _decorate(history, selected), "", history, thread_id, selected
+    yield _decorate(history, selected), "", history, thread_id, selected, cited
 
     last_answer = ""
     for ev in chat_core.stream(text, thread_id):
@@ -136,16 +138,41 @@ def respond(text, history, thread_id, selected):
                 }
             )
         elif kind == "sources":
-            block = _sources_block(ev.get("items", []), last_answer)
+            items = ev.get("items", [])
+            # ⚠️ 记下"这次回答真正引用了哪几篇"（S 号 → doc_id）——
+            #    存 QA 文档时按这个建边（9 篇就建 9 条边，不是 30 条）
+            cited = _cited_doc_ids(items, last_answer)
+            block = _sources_block(items, last_answer)
             if block:
                 history.append({"role": "assistant", "content": block})
         elif kind == "error":
             history.append(
                 {"role": "assistant", "content": f"❌ 出错了：{ev.get('content')}"}
             )
-        yield _decorate(history, selected), "", history, thread_id, selected
+        yield _decorate(history, selected), "", history, thread_id, selected, cited
 
-    yield _decorate(history, selected), "", history, thread_id, selected
+    yield _decorate(history, selected), "", history, thread_id, selected, cited
+
+
+def _cited_doc_ids(items: list[dict], answer: str) -> list[str]:
+    """这次回答【真正引用了】哪几篇原始文档（返回 doc_id）。
+
+    ⚠️ 为什么不用"检索到几篇就建几条边"：
+       一次检索会召回二三十篇，但答案通常只用九篇。
+       把三十篇都连上 → 这篇 QA 在图上就是个" hubs "，
+       PPR 扩散会把它带到一堆没关系的文档上 ——
+       正是我们一直在治的"噪声边"问题。
+    """
+    used = _parse_used_sources(answer)
+    if not used:
+        return []
+    by_id = {s.get("id"): s for s in items}
+    out = []
+    for sid in used:
+        s = by_id.get(sid)
+        if s and s.get("doc_id") and s["doc_id"] not in out:
+            out.append(s["doc_id"])
+    return out
 
 
 def toggle_select(sel, history, selected):
@@ -171,37 +198,10 @@ def toggle_select(sel, history, selected):
     return _decorate(history, selected), history, selected, ""
 
 
-USED_SECTION = "## 用到的资料"
-"""答案里"引用清单"小节的标题。
+USED_SECTION = chat_core.USED_SECTION
+"""答案里"引用清单"小节的标题（契约在 chat_core 里，格式由 prompt 定）。"""
 
-⚠️ 这是【prompt 和程序之间的契约】：
-   格式由 agent/main/prompts.py 的 MODEL_PROMPT 定义（让 LLM 自己输出），
-   程序只负责读这个清单 —— 【不去猜正文里的行内标记】。
-   早前的做法是在程序里硬匹配 "[[S1]]"，那是把 prompt 的格式又抄了一遍：
-   模型换个写法（[S1]、（S1））过滤就静默失效，
-   34 篇检索结果又全被当成"引用"列出来。
-"""
-
-
-def _parse_used_sources(answer: str) -> list[str]:
-    """从答案里读出"用到的资料"清单。
-
-    格式是 prompt 定的（## 用到的资料 + "- S1"），这里只负责读。
-    """
-    if not answer or USED_SECTION not in answer:
-        return []
-    tail = answer.split(USED_SECTION, 1)[1]
-    ids = []
-    for line in tail.splitlines():
-        line = line.strip()
-        if not line.startswith("-"):
-            if ids:  # 清单结束了
-                break
-            continue
-        sid = line.lstrip("-").strip().strip("`")
-        if sid and sid not in ids:
-            ids.append(sid)
-    return ids
+_parse_used_sources = chat_core._parse_used_sources
 
 
 def _strip_used_section(answer: str) -> str:
@@ -226,15 +226,17 @@ def _strip_used_section(answer: str) -> str:
 
 
 def _sources_block(items: list[dict], answer: str = "") -> str:
-    """把来源拼成一个 markdown 块。
+    """把来源拼成【纯文本】块。
 
-    ⚠️ 【只列 LLM 自己声明"用到"的那些】——
+    ⚠️ 为什么不用 markdown：
+       markdown 的标题/加粗/列表有自己的字号，
+       夹在正文里字号不一致，看着像"另一个字体"（主人的原话）。
+       所以这里输出纯文本，行尾加两个空格（markdown 的硬换行），
+       字号就和正文完全一样。
+
+    ⚠️ 只列 LLM 自己声明"用到"的那些 ——
        检索一次会召回十几篇文档，但答案通常只用得上三五篇。
-       把 34 篇全列成"引用来源"是误导：
-       主人会以为答案全都基于这 34 篇。
-
-    ⚠️ 用的是 prompt 约定的"## 用到的资料"清单，不是程序去猜行内标记
-       （见 USED_SECTION 的说明）。
+       把三十来篇全列成"引用来源"是误导。
     """
     if not items:
         return ""
@@ -244,31 +246,31 @@ def _sources_block(items: list[dict], answer: str = "") -> str:
 
     if used_ids:
         used = [by_id[i] for i in used_ids if i in by_id]
-        lines = ["**📎 用到的资料**"]
+        lines = ["📎 用到的资料"]
         for s in used:
-            head = f"- `{s['id']}` **{s['title']}**"
+            head = f"{s['id']}　{s['title']}"
             if s.get("path"):
-                head += f" · `{s['path']}`"
+                head += f"　{s['path']}"
             lines.append(head)
             if s.get("snippet"):
-                lines.append(f"  > {s['snippet'].replace(chr(10), ' ')[:100]}…")
+                lines.append(f"　　{s['snippet'].replace(chr(10), ' ')[:100]}…")
         rest = len(items) - len(used)
         if rest > 0:
-            lines.append(f"\n<sub>（本次检索到 {len(items)} 篇材料，其中 {len(used)} 篇被引用）</sub>")
-        return "\n".join(lines)
+            lines.append(f"（本次检索到 {len(items)} 篇材料，其中 {len(used)} 篇被引用）")
+        return "  \n".join(lines)
 
     # ── 兜底：模型没给清单 ──
     #    诚实一点：标成"检索到的材料"，不声称是引用
-    lines = [f"**📚 本次检索到的材料（{len(items)} 篇）**"]
+    lines = [f"📚 本次检索到的材料（{len(items)} 篇）"]
     for s in items[:10]:
-        head = f"- `{s['id']}` {s['title']}"
+        head = f"{s['id']}　{s['title']}"
         if s.get("path"):
-            head += f" · `{s['path']}`"
+            head += f"　{s['path']}"
         lines.append(head)
     if len(items) > 10:
-        lines.append(f"<sub>…还有 {len(items) - 10} 篇</sub>")
-    lines.append("\n<sub>（答案里没有「用到的资料」清单，所以只列检索结果，不声称被引用）</sub>")
-    return "\n".join(lines)
+        lines.append(f"…还有 {len(items) - 10} 篇")
+    lines.append("（答案里没有「用到的资料」清单，所以只列检索结果，不声称被引用）")
+    return "  \n".join(lines)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -325,8 +327,13 @@ def do_upload(file_obj):
 # ═══════════════════════════════════════════════════════════
 # 💾 保存对话记录
 # ═══════════════════════════════════════════════════════════
-def do_save_records(history, thread_id, selected, title_in):
-    """把勾选的对话记录存成一篇文档（并和它引用的原始文档建边）。"""
+def do_save_records(history, thread_id, selected, title_in, cited):
+    """把勾选的对话记录存成一篇文档（并和它引用的原始文档建边）。
+
+    ⚠️ 建边只连【真正被引用过】的那几篇（cited），
+       不是"检索到几篇就连几篇" ——
+       见 _cited_doc_ids 的说明。
+    """
     history = list(history or [])
     selected = [int(i) for i in (selected or [])]
 
@@ -368,9 +375,14 @@ def do_save_records(history, thread_id, selected, title_in):
 
     body = summarize_chat(msgs, build_model())
 
-    # 这段对话涉及的原始文档（轨迹 + 正文里的《…》）
+    # 这段对话涉及的原始文档
+    # ⚠️ 优先用【这次回答真正引用过】的那几篇（cited）——
+    #    没有才退回"轨迹 + 正文里的《…》"（那是召回级别的，会有噪声）。
     user_inputs = [m.content for m in msgs if m.role == "user"]
-    doc_ids, notes = source_doc_ids(thread_id, user_inputs, body)
+    doc_ids = list(cited or [])
+    notes = []
+    if not doc_ids:
+        doc_ids, notes = source_doc_ids(thread_id, user_inputs, body)
 
     result = save_qa_doc(
         title=title,
@@ -401,6 +413,8 @@ def build_ui():
         thread_id = gr.State("")
         selected = gr.State([])
         """被勾选（要保留）的消息下标。"""
+        cited = gr.State([])
+        """这次回答【真正引用过】的原始文档 doc_id（存 QA 文档时按它建边）。"""
 
         gr.Markdown(
             """
@@ -454,13 +468,13 @@ def build_ui():
         # ── 事件 ──
         send.click(
             respond,
-            inputs=[msg, history, thread_id, selected],
-            outputs=[chat, msg, history, thread_id, selected],
+            inputs=[msg, history, thread_id, selected, cited],
+            outputs=[chat, msg, history, thread_id, selected, cited],
         )
         msg.submit(
             respond,
-            inputs=[msg, history, thread_id, selected],
-            outputs=[chat, msg, history, thread_id, selected],
+            inputs=[msg, history, thread_id, selected, cited],
+            outputs=[chat, msg, history, thread_id, selected, cited],
         )
         # ⭐ 点消息旁边的选项 → 选中/取消选中这条记录
         chat.option_select(
@@ -471,7 +485,7 @@ def build_ui():
         upload.change(do_upload, inputs=[upload], outputs=[status])
         save_btn.click(
             do_save_records,
-            inputs=[history, thread_id, selected, title_tb],
+            inputs=[history, thread_id, selected, title_tb, cited],
             outputs=[status, title_tb],
         )
 

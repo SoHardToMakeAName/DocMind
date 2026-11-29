@@ -441,6 +441,7 @@ def _build_sources(
             {
                 "source_id": source_id,
                 "kind": kind,
+                "doc_id": hit.get("doc_id", ""),
                 "doc_title": hit.get("doc_title", ""),
                 "section_path": hit.get("section_path", ""),
                 "page_no": hit.get("page_no"),

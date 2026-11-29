@@ -75,6 +75,9 @@ def rag_search(state: DocState) -> dict:
             {
                 "source_id": f"S{source_offset + i + 1}",
                 "kind": "document",
+                # ⚠️ doc_id 必须带上 —— 机制③（qa 建边）要知道
+                #    "这篇问答引用了哪几篇原始文档"（靠 S 号 → doc_id 反查）
+                "doc_id": hit.get("doc_id", ""),
                 "doc_title": hit.get("doc_title", ""),
                 "section_path": hit.get("section_path", ""),
                 "page_no": hit.get("page_no"),
@@ -92,7 +95,9 @@ def rag_search(state: DocState) -> dict:
         best_score=max((h.get("score") or 0.0 for h in hits), default=0.0),
         # ⚠️ doc_ids 必须记下来 —— 机制③（qa 建边）要知道"这轮问答
         #    涉及了哪些原始文档"，事后没法从 state 反推（state 跨轮会重置）。
-        doc_ids=sorted({h.get("doc_id", "") for h in hits if h.get("doc_id")}),
+        # ⚠️ 保留召回顺序（不要 sorted）—— 排序会丢掉相关性排序，
+        #    而"兜底建边"要按相关性取前几篇
+        doc_ids=list(dict.fromkeys(h.get("doc_id", "") for h in hits if h.get("doc_id"))),
     )
 
     return {"hits": hits, "doc_sources": sources}
@@ -192,6 +197,7 @@ def graph_search(
             {
                 "source_id": f"S{existing_offset + i + 1}",
                 "kind": "document",
+                "doc_id": hit.get("doc_id", ""),
                 "doc_title": hit.get("doc_title", ""),
                 "section_path": hit.get("section_path", ""),
                 "page_no": hit.get("page_no"),
