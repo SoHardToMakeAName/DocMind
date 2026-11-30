@@ -6,7 +6,7 @@
   · 需要【累加】的字段必须显式挂 reducer，否则并行写会抛 InvalidUpdateError
   · State 会被 checkpointer 反复序列化，别放大对象进去
 
-参考：agentic-rag-for-dummies-main/project/rag_agent/graph_state.py
+参考：agentic-rag-for-dummies 的状态定义
 """
 from __future__ import annotations
 

@@ -15,14 +15,14 @@
     PPR 把 RAG 打出来的 anchor 分数当【重启向量】，随机游走从 anchor 出发，
     每一步以 α 的概率跳回 anchor —— 这才是"从 anchor 扩散"。
 
-    实测（玩具图，10 节点）：
+    在一个 10 节点的玩具图上：
         anchor=c    → c(0.275) f(0.250) b(0.158) a(0.158) d(0.062)
         anchor=h(孤岛) → h(0.150) 其余全 0（干净地什么都不扩散）
         1 跳/2 跳对比 → 2 跳会把 anchor 的邻居的邻居全拉进来，孤岛反而安全
                        PPR 给了【带分数的排序】，能和 RAG 分融合
 
 【⚠️ hub 陷阱】
-    度数高的节点天然拿高分（更多路径可达）。实测 hub 的 PPR 分只比 anchor 低一点。
+    度数高的节点天然拿高分（更多路径可达）—— hub 的 PPR 分只比 anchor 低一点。
     缓解：PPR 分只当【先验】，最终由 rerank 裁决 —— 这是两轮 rerank 的意义。
 """
 from __future__ import annotations
@@ -79,7 +79,7 @@ KIND_LINK = "link"
 KIND_TAG = "tag"
 """机制② 相同 tag（人工标签直接连的边）。
 
-⚠️ 【已弃用】—— 同 tag 两两建边会成团（实测 16 篇同 tag → 120 条边
+⚠️ 【已弃用】—— 同 tag 两两建边会成团（16 篇同 tag → 120 条边
    → PPR 组内分数完全相等 → top-k 切分变成任意的）。
    现在 tag 只当【检索种子】，边由语义决定（见 KIND_SEM）。
    这个常量保留，是为了将来做对照实验。
@@ -188,6 +188,25 @@ class DocGraph:
                 out.append(other)
         return out
 
+    def neighbors_by_kind(self, doc_id: str, kind: str) -> list[str]:
+        """一篇文档的【某一种边】的邻居。
+
+        ⚠️ 为什么要按 kind 分：qa 边是【无向】的（src<dst 存一条），
+           所以从"原始文档"看过去，qa 邻居是那些 QA 文档；
+           从"QA 文档"看过去，qa 邻居才是它当初引用的原始文档。
+           ⇒ 判断"谁是谁"得靠 kind + 调用方的身份，不能只看边。
+        """
+        cur = self._conn.execute(
+            "SELECT src, dst FROM edges WHERE kind = ? AND (src = ? OR dst = ?)",
+            (kind, doc_id, doc_id),
+        )
+        out = []
+        for r in cur.fetchall():
+            other = r["dst"] if r["src"] == doc_id else r["src"]
+            if other != doc_id:
+                out.append(other)
+        return out
+
     def count(self, kind: str | None = None) -> int:
         if kind is None:
             cur = self._conn.execute("SELECT COUNT(*) FROM edges")
@@ -249,10 +268,10 @@ def build_edges(
        增量维护的 bug 面积远大于重建的成本（32 篇文档 = 毫秒级）。
 
     ⚠️ 机制① 只扫 md / txt。PDF 是二进制，正则扫 [[ ]] 会匹配到二进制垃圾
-       （实测踩过：10 篇 PDF 全部误命中）。PDF 之间要建边得走别的路子。
+       （10 篇 PDF 全部误命中）。PDF 之间要建边得走别的路子。
 
     ⚠️ 机制②（tag）不再是"同 tag 直接连边"——
-       那样会成团（实测 16 篇同 tag → 120 条边 → PPR 分数全相等，
+       那样会成团（16 篇同 tag → 120 条边 → PPR 分数全相等，
        top-k 切分变成任意的）。
        现在 tag 只当【检索种子】，连不连得上由内容决定（见 semantic_edges.py）。
     """

@@ -344,9 +344,15 @@ def save_qa_doc(
     if not body:
         return {"ok": False, "error": "正文是空的"}
 
-    tags = [t.strip() for t in (tags or []) if t.strip()]
-    if "qa" not in tags:
-        tags.insert(0, "qa")
+    # ⚠️ QA 文档【一律不打 tag】——
+    #    主人的决定：QA 是"指针"（指向当初被引用的原始文档），不是"内容"。
+    #    tag 的作用是给内容分类、用它做语义建边的检索方向 ——
+    #    给 QA 打 tag 就会让它参与 tag 组建边（那一组全是 QA → 团）。
+    #    而且"这是不是 QA"也不靠 tag 判断，靠路径（documents/qa/）。
+    #
+    #    所以这里【忽略调用方传的 tags】—— 哪怕传了也不写进 frontmatter，
+    #    QA 文档的 tag 永远是空的，落库后只有【引用建边】（qa 边）。
+    tags = []
 
     # ── 1. 写文件 ──
     qa_dir = config.QA_DIR

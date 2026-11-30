@@ -9,10 +9,10 @@
   本文件的 tool 只是把同一份结果包成字符串，让 LLM 能直接读。
 
 预留（后面几天填）：
-  · read_source(source_id) —— 展开某条引用的原文，Day 3
-  · recall_memory()         —— LLM 主动查长期记忆，Day 4
+  · read_source(source_id) —— 展开某条引用的原文
+  · recall_memory()         —— LLM 主动查长期记忆
 
-参考：agentic-rag-for-dummies-main/project/rag_agent/tools.py
+参考：agentic-rag-for-dummies 的工具组织方式
 """
 from langchain_core.tools import tool
 
@@ -31,7 +31,7 @@ class ToolFactoryMain:
         could be answered from their own files, search here first. Do not search the web
         before trying this.
         """
-        # TODO(Day 3): retrieval.retrieve_local 接真实检索后，这里自动就有内容了
+        # 真实检索接上后，这里自动就有内容了
         return format_hits(retrieve_local(query))
 
     def _search_web(self, query: str) -> str:
@@ -41,7 +41,7 @@ class ToolFactoryMain:
         cannot provide: recent events, official documentation, or general public
         knowledge. Do not use it for questions about the user's own files.
         """
-        # TODO(Day 5): retrieval.search_web_tavily 接 Tavily 后自动有内容
+        # 联网搜索接上后，这里自动就有内容
         return format_hits(search_web_tavily(query))
 
     def create_tools(self) -> list:

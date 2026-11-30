@@ -9,7 +9,7 @@
                                        ┌─────────────────────────────────────────┘
                                        └──→ orchestrator（回到循环）
 
-模式参考：agentic-rag-for-dummies-main/project/rag_agent/graph.py
+模式参考：agentic-rag-for-dummies 的主图拓扑
   · partial(node_fn, llm=llm) 注入依赖   (:29-34)
   · add_conditional_edges(节点, 路由函数, {键: 节点名}) 路径映射  (:37)
   · compile(checkpointer=..., interrupt_before=[...])       (:59)
@@ -41,10 +41,8 @@ from llm import build_model
 DATA_DIR = config.DATA_DIR
 """对话历史（checkpointer）的落盘目录。
 
-⚠️ 之前写成 `Path(__file__).resolve().parents[1] / "data"` ——
-   graph.py 在 agent/main/ 下，parents[1] 是【agent/】不是项目根，
-   于是对话历史实际落在 agent/data/checkpoints.sqlite（和项目的数据目录分家了）。
-   统一走 config.DATA_DIR（项目根的 data/），别在子包里另开一份。
+统一走 config.DATA_DIR（项目根的 data/），别在子包里另开一份，
+否则数据会散落在多个目录里。
 """
 
 CHECKPOINT_DB_PATH = DATA_DIR / "checkpoints.sqlite"

@@ -1,6 +1,6 @@
 """结构化输出的 schema。
 
-参考：agentic-rag-for-dummies-main/project/rag_agent/schemas.py
+参考：agentic-rag-for-dummies 的结构化输出 schema
 """
 from __future__ import annotations
 

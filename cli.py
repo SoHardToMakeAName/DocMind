@@ -7,7 +7,7 @@
 会话内的命令（在对话框里直接打，和 GUI 完全一样）：
     /listdoc   /deldoc   /rebuild   /state   /new
 
-参考：deep-search-pro 的 CLI/REPL 形态、emotional-companion 的 src/index.ts REPL
+参考：deep-search-pro 的 CLI/REPL 形态
 """
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ def main() -> int:
     print(BANNER)
 
     # ⚠️ 对话逻辑在 chat_core.stream() —— GUI 和 CLI 走的是【同一条路】。
-    #    这里只是"把它打印出来"的薄适配器（DEVELOPMENT_PLAN §7.4）。
+    #    这里只是"把它打印出来"的薄适配器。
     graph = chat_core.get_graph()
 
     while True:

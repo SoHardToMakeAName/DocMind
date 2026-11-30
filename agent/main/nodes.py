@@ -134,7 +134,7 @@ def orchestrator(state: DocMindState, llm: Any) -> dict:
     返回：action / search_query / clarification_question
 
     用 structured output 而不是 tool_call —— 让路由变成【受约束的决策】，
-    这样 Day 6 评测时"路由正确率"是个可量化的指标，而不是自由发挥。
+    这样"路由正确率"就是个可量化的指标，而不是自由发挥。
     """
     context = _format_context(state)
 
@@ -165,7 +165,7 @@ def orchestrator(state: DocMindState, llm: Any) -> dict:
         update["clarification_question"] = decision.question
 
     # 🚨 在线埋点：orchestrator 每次的决策都要留痕
-    #    （Day 7 要用它判断"哪种路由决策的成功率高"）
+    #    （用它判断"哪种路由决策的成功率高"）
     record(
         state.get("turn_id", ""),
         "main",
@@ -328,7 +328,7 @@ def human_feedback(state: DocMindState) -> dict:
     # 首次执行到这里会抛 GraphInterrupt；恢复时这里直接返回用户的回答
     answer = interrupt({"question": question})
 
-    # 🚨 在线埋点：追问是"多余追问"的高发区，Day 7 要靠它收紧 prompt
+    # 🚨 在线埋点：追问是"多余追问"的高发区，靠它收紧 prompt
     record(
         state.get("turn_id", ""),
         "main",
@@ -364,7 +364,7 @@ def model(state: DocMindState, llm: Any) -> dict:
         ]
     )
 
-    # 🚨 在线埋点：答案 + 这一轮的完整统计，Day 6/7 都要用
+    # 🚨 在线埋点：答案 + 这一轮的完整统计
     answer = ai_msg.content if isinstance(ai_msg.content, str) else str(ai_msg.content)
     record(
         state.get("turn_id", ""),
@@ -414,6 +414,21 @@ def _format_context(state: DocMindState) -> str:
                 text=block.get("text", ""),
             )
         )
+
+    # ── 来源清单 ──
+    #    ⚠️ 为什么父 agent 也需要它：
+    #    父 agent 看到的只是子 agent 的【报告】，报告里带 [[S1]] 但不带标题；
+    #    没有这份清单，它分不清哪个 S 号是原始文档、哪个是历史问答记录
+    #    → prompt 里那条"优先用原始文档"的规则就没法执行。
+    sources = state.get("sources", [])
+    if sources:
+        lines = ["", "来源清单（source id → 文档）："]
+        for s in sources:
+            mark = "  [历史问答记录]" if s.get("is_qa") else ""
+            title = s.get("doc_title") or s.get("source_title") or "?"
+            lines.append(f"{s.get('source_id')}  {title}{mark}")
+        parts.append("\n".join(lines))
+
     return "\n".join(parts)
 
 

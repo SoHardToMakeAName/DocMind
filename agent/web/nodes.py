@@ -18,6 +18,7 @@ from langchain_core.messages import (
     ToolMessage,
 )
 
+from agent.message_guard import effective_tool_calls, ensure_tool_calls_answered
 from agent.web.prompts import FINALIZE_PROMPT, PLAN_PROMPT
 from agent.web.state import WebState
 from agent.web.tools import WEB_TOOLS, run_search
@@ -46,11 +47,16 @@ def plan(state: WebState, llm: Any, max_rounds: int, max_evidence: int) -> dict:
         *state.get("msgs", []),
     ]
 
+    # 发给 API 之前过一遍守卫：历史里只要有一条 tool_call 没人应答，
+    # API 就会拒收（"insufficient tool messages following tool_calls message"）。
+    messages = ensure_tool_calls_answered(messages)
+
     ai_msg = llm.bind_tools(WEB_TOOLS).invoke(messages)
 
     # 🚨 在线埋点：plan 的每一次决策（打算搜什么 / 打算收工）
-    #    这是 Day 7 判断"检索策略好不好"最直接的证据
-    calls = getattr(ai_msg, "tool_calls", None) or []
+    #    用 effective_tool_calls：参数不合规范时解析结果是空的，
+    #    但那次调用依然存在 —— 也算一次决策。
+    calls = effective_tool_calls(ai_msg)
     record(
         state.get("turn_id", ""),
         "web",
@@ -92,7 +98,11 @@ def run_tools(
     """
     msgs = state.get("msgs", [])
     last = msgs[-1] if msgs else None
-    calls = getattr(last, "tool_calls", None) or []
+    # ⚠️ 用 effective_tool_calls（解析后的 + 原始的）——
+    #    模型传的参数不合 schema 时，LangChain 解析不出来，
+    #    但原始调用还在 additional_kwargs 里 —— 那次调用照样要执行/应答，
+    #    不然它就悬空了（→ API 400）。
+    calls = effective_tool_calls(last) if last is not None else []
 
     out: list[Any] = []
     new_hits: list[dict] = []
@@ -113,6 +123,21 @@ def run_tools(
         args = call.get("args") or {}
 
         if name == "search":
+            # ⚠️ 参数不是合法 JSON（LangChain 解析失败的那类调用）——
+            #    别硬跑（跑出来也是垃圾），直接告诉模型格式不对，让它改。
+            if call.get("invalid") or "__raw__" in (args or {}):
+                out.append(
+                    ToolMessage(
+                        content=(
+                            "这次 search 的参数格式不对（不是合法的 JSON 数组），"
+                            "请改成 {\"queries\": [\"检索式1\", \"检索式2\"]} 再调用。"
+                        ),
+                        tool_call_id=call["id"],
+                        name="search",
+                    )
+                )
+                continue
+
             if query_budget <= 0:
                 # ⚠️ 必须给每个 tool_call 都回一条 ToolMessage，
                 #    否则会有悬空的 tool_call，下一次 API 调用直接报错
@@ -125,7 +150,19 @@ def run_tools(
                 )
                 continue
 
-            raw_queries = [q for q in (args.get("queries") or []) if q and q.strip()]
+            # ⚠️ 模型可能把 queries 传成【字符串】而不是数组。
+            #    直接迭代字符串会变成逐【字】检索（查"卡""彭""铁"），
+            #    拿回一堆不相关的网页。
+            #    这里统一成数组：一个字符串就当一个检索式
+            #    （不按空格切 —— 中文按空格切出来的碎片没有检索价值）。
+            raw = args.get("queries")
+            if isinstance(raw, str):
+                raw_queries = [raw.strip()] if raw.strip() else []
+            elif isinstance(raw, (list, tuple)):
+                raw_queries = [q.strip() for q in raw if isinstance(q, str) and q.strip()]
+            else:
+                raw_queries = []
+
             queries = raw_queries[:query_budget]
             query_budget -= len(queries)
 
@@ -168,6 +205,17 @@ def run_tools(
                 ToolMessage(content="已收工，报告已提交。", tool_call_id=call["id"], name="finish")
             )
 
+        else:
+            # 未知工具名也必须回一条 ToolMessage，否则这次调用悬空，
+            #    下一次请求会被 API 拒收。
+            out.append(
+                ToolMessage(
+                    content=f"没有名为 {name!r} 的工具，请只用 search 或 finish。",
+                    tool_call_id=call["id"],
+                    name=name or "unknown",
+                )
+            )
+
     updates: dict[str, Any] = {}
     if searched:
         updates["web_sources"] = state.get("web_sources", []) + new_sources
@@ -197,7 +245,7 @@ def finalize(state: WebState, llm: Any, max_evidence: int) -> dict:
     extra: list[Any] = []
 
     last = msgs[-1] if msgs else None
-    pending = getattr(last, "tool_calls", None) or []
+    pending = effective_tool_calls(last) if last is not None else []
     if pending:
         answered = {m.tool_call_id for m in msgs if isinstance(m, ToolMessage)}
         for call in pending:
@@ -212,13 +260,17 @@ def finalize(state: WebState, llm: Any, max_evidence: int) -> dict:
 
     context = _format_context(state)
 
-    ai_msg = llm.invoke(
+    # 再过一遍守卫：extra 只补了"最后一条"的应答，
+    #    历史里更早的悬空调用由守卫统一处理
+    final_messages = ensure_tool_calls_answered(
         [
             SystemMessage(content=FINALIZE_PROMPT.format(context=context)),
             *msgs,
             *extra,
         ]
     )
+
+    ai_msg = llm.invoke(final_messages)
 
     # 🚨 在线埋点：预算耗尽强制收尾 —— 这是"搜得太多"的信号
     record(

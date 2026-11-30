@@ -5,7 +5,7 @@
   · sparse ：**Qdrant BM42** —— 字面
 
   ⚠️ 为什么不用 `Qdrant/bm25`：它按【空白】分词，中文整句会被当成一个词
-     （实测 14 字的中文句 → 1 个 token，两段完全不同的中文 token 交集 = 0，
+     （14 字的中文句 → 1 个 token，两段完全不同的中文 token 交集 = 0，
       BM25 直接失效）。
      BM42 用的是多语言 MiniLM 的分词器，中文能切出真正的词。
 
@@ -141,14 +141,63 @@ class VectorStore:
            然后报 "'SparseVectorParams' object has no attribute 'size'"。
         """
         existing = {c.name for c in self._client.get_collections().collections}
-        if self.collection in existing:
-            return
+        if self.collection not in existing:
+            self._client.create_collection(
+                collection_name=self.collection,
+                vectors_config=VectorParams(
+                    size=self.embedder.dim, distance=Distance.COSINE
+                ),
+                sparse_vectors_config={"sparse": SparseVectorParams()},
+            )
+        self._ensure_payload_index()
 
-        self._client.create_collection(
-            collection_name=self.collection,
-            vectors_config=VectorParams(size=self.embedder.dim, distance=Distance.COSINE),
-            sparse_vectors_config={"sparse": SparseVectorParams()},
-        )
+    def _ensure_payload_index(self) -> None:
+        """给 doc_id 建 payload 索引（倒排表）。
+
+        ⚠️ 为什么需要：
+           Qdrant 的 payload 默认【不建索引】→ 带 filter 的查询只能
+           "先按向量搜、拿到候选再逐个检查 filter"（后置过滤），
+           不够 limit 时得继续往回扫，扫描量不可控。
+
+           有了 payload index，filter 就能【前置】下推：
+           先查倒排表拿到"满足 doc_id IN (...) 的那批 point id"，
+           再只在这批点里做向量搜索 —— 候选集一开始就是小的。
+
+           ⚠️ 二轮 RAG（命中 QA → 在它引用的那几篇原始文档里搜）
+              正好是"高频 + 强过滤"的场景，后置过滤最吃亏 → 值得建。
+
+           ⚠️ payload index 只影响【速度】，不影响检索结果 ——
+              它是加速器，不是规则。
+
+        ⚠️ 只建 doc_id —— 其余字段（parent_size / index / is_table…）
+           是给 LLM 看的，不是用来筛的，建了只浪费空间。
+
+        ⚠️【本地嵌入式模式下它其实不生效】——
+           Qdrant 自己会警告：
+             "Payload indexes have no effect in the local Qdrant ...
+              Please use server Qdrant if you need payload indexes."
+           嵌入式模式下 filter 一律是后置过滤（搜完再筛）。
+           这里照样建 —— 一是上 Server Qdrant 时立刻生效，
+           二是它是【正确性无关】的加速器，不建也不影响结果。
+           （要真正吃到 pre-filter，得把 Qdrant 换成 server 模式。）
+        """
+        import warnings
+
+        try:
+            info = self._client.get_collection(self.collection)
+            schema = info.payload_schema or {}
+            if "doc_id" not in schema:
+                with warnings.catch_warnings():
+                    # 本地模式那句警告每次启动都刷屏，压掉它（不影响功能）
+                    warnings.filterwarnings("ignore", message=".*Payload indexes.*")
+                    self._client.create_payload_index(
+                        collection_name=self.collection,
+                        field_name="doc_id",
+                        field_schema="keyword",
+                    )
+        except Exception as exc:  # noqa: BLE001
+            # 建索引失败不影响正确性（只是慢一点），别让整个启动挂掉
+            print(f"⚠️ 建 doc_id payload 索引失败（不影响功能）：{exc}")
 
     def upsert_children(self, children: list) -> int:
         """把子块写进向量库。返回写入条数。
@@ -179,7 +228,7 @@ class VectorStore:
                 # 【子块的唯一 id】格式 = f"{doc_id}_p{父块序号}_c{子块序号}"
                 #   例：d_265c2344_p0_c2
                 #   用途：① 幂等 upsert（同一 child_id 覆盖而不是重复插入）
-                #        ② Day 3 引用校验时逐条核对
+                #        ② 引用校验时逐条核对
                 "child_id": child.child_id,
 
                 # 【父块的 id】格式 = f"{doc_id}_p{父块序号}"
@@ -239,7 +288,7 @@ class VectorStore:
             # ⚠️ point id 必须【跨进程确定】：Qdrant 按 id 覆盖，id 不稳定就会
             #    重复插入而不是覆盖。
             #    ❌ abs(hash(child_id)) —— Python 字符串哈希每个进程带随机盐
-            #       （实测同一字符串三个进程三个值）→ 重跑一次就多一份全量副本
+            #       （同一字符串三个进程三个值）→ 重跑一次就多一份全量副本
             #    ✅ sha1 取前 15 位十六进制 = 60 位，落在 Qdrant 的 uint64 范围内
             point_id = int(hashlib.sha1(child.child_id.encode("utf-8")).hexdigest()[:15], 16)
             points.append(PointStruct(id=point_id, vector=vector, payload=payload))
@@ -342,7 +391,7 @@ class VectorStore:
            但它的 hits 仍然会进 fused dict，在 limit 边界上挤掉 dense 的结果。
 
         为什么不直接用 qdrant 的 prefetch 混合：那个 API 的版本差异大，
-        自己融合更可控，也能把两路的原始排名记下来（Day 6 评测要看）。
+        自己融合更可控，也能把两路的原始排名记下来（评测要看）。
         """
         from qdrant_client.models import SparseVector
 

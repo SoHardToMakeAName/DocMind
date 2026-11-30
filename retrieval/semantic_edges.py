@@ -1,21 +1,18 @@
 """语义建边 —— 用 tag 当检索种子，决定哪些文档之间有边。
 
 【核心思路】
-    主人原本的设计是"同 tag 就建边"。实测发现这样会【成团】：
-    16 篇书评都打「书评」→ 团里 120 条边 → PPR 分数全部相等，
-    top-k 切分变成任意的，而且"都是书评"这个信息只有 1 bit。
-
-    现在改成：
+    tag 不是"分组标签"，而是【检索方向】：
         tag → 当作 query 进向量库检索 → rerank 打分
             → Otsu 找阈值（哪些 chunk 真的相关）
             → 每个 doc 取【阈值之上】的 chunk 求平均 → doc 分
             → 组内 doc ↔ 高分组外 doc 建边
 
-    关键变化：
-        【边由语义决定，不由标签决定】
-        tag 只是"从哪儿开始找"的方向，最终连不连得上由内容说了算。
+    【边由语义决定，不由标签决定】
+    tag 只说"从哪儿开始找"，最终连不连得上由内容说了算。
+    这样就不会成团（16 篇都打「书评」时，成团会让 120 条边的
+    PPR 分数全部相等，top-k 切分变成任意的，而"都是书评"只有 1 bit 信息）。
 
-    好处（实测）：
+    收益：
         · 不会成团 —— 只有真正相关的 doc 才进候选
         · 能发现作者没标注的关联
           （例：tag=政治哲学 召回了「资本主义的文化渊源」（韦伯），
@@ -23,7 +20,7 @@
         · 组内 doc 的分数不再退化（每个 doc 的分是多个 chunk 的均值，
           不是被单个走运 chunk 抬起来的 max）
 
-【实测数据（主人家真实语料，32 篇 / 14 个 tag 组）】
+【阈值方法对比（实测：本地语料 32 篇 / 14 个 tag 组）】
     方法              保留chunk  保留doc  组内(留)  组外(留)
     otsu                    7.6       3.4     1.8      1.6   ← 组内/组外比最高
     gmm                    27.1       8.7     2.4      6.3
@@ -49,24 +46,71 @@ from retrieval.threshold import Cut, otsu
 RECALL_K = 50
 """每个 tag 召回多少 chunk（rerank 之前）。"""
 
-MIN_TAG_SCORE = 0.3
-"""tag 最高分低于这个值 → 跳过这个 tag。
+TAG_QUERY_TEMPLATE = "关于{tag}的论述"
+"""tag → rerank 用的 query 句式。
 
-⚠️ 这是一道【门槛】，不是排序规则：
-   有些 tag 太抽象（例："权力" 最高分只有 0.064），
-   rerank 根本匹配不上 —— 这种 tag 建出来的边全是噪声。
-   具体概念的 tag（多模态 0.943 / 极权主义 0.961）才建得出好边。
+⚠️ 为什么不能直接把裸 tag 当 query：
+   bge-reranker-v2-m3 判的是"这段文字【回答了】这个 query 吗"，
+   裸主题词是它的【分布外输入】—— 同一段谈"权力"的原文：
+       query="权力"                        → 0.064
+       query="权力体系"                     → 0.742
+       query="权力越过了江湖庙堂的界限伸进了黑山岛" → 0.937
+   也就是说：分数高低取决于【query 的句式】，不是"内容像不像"。
+   而 tag 恰恰是裸主题词 —— 于是"明明该连的文档"被判成不相关。
+
+   换成自然语句之后，两边第一次分开了：
+       真实 tag「权力」  0.064 → 0.127
+       真实 tag「科技」  0.094 → 0.224
+       无意义 tag「饺子做法」 0.320 → 0.022  ← 裸 tag 时它反而拿高分！
+
+   ⚠️ 不是所有句子都行（实测 12 种句式）：
+       「这个文段是关于X这一主题的吗？」→ 平均 top1 只有 0.156，
+       科技/AI/人文主义/影评 全部塌到地板下 —— 是/否问句把模型判成了
+       "这段话提到过 X 吗"。
+       「关于X的论述」→ 平均 top1 0.445，是最优解。
 """
 
-MIN_TAG_MEMBERS = 2
-"""至少几篇文档打了这个 tag 才建边（一个文档的 tag 建不出边）。"""
+MIN_TAG_SCORE = 0.05
+"""tag 最高分低于这个值 → 这个 tag 建不出边。
 
-DOC_SCORE_THRESHOLD = 0.1
-"""doc 分低于这个值 → 不建边。
+⚠️ 这是一道【地板】，不是【刻度】—— 两者的区别很重要：
+   · 地板（绝对值）：挡"这个 tag 在整个语料里压根不存在"，
+     所以它必须【低】，只要能挡住整片长尾就行。
+   · 刻度（相对值）：决定"哪些 doc 算邻居"，
+     绝对值在这里是有害的（见 DOC_SCORE_RATIO）。
 
-doc 分 = 该 doc 在【阈值之上】的 chunk 的平均分。
-所以它天然低于 chunk 分 —— 一个 doc 只有一个 0.2 的 chunk 过线，
-doc 分就是 0.2；一个 doc 有 5 个 0.05 的 chunk 过线，doc 分是 0.05。
+   实测：真实 tag 最低 0.058（科技），
+   无意义 tag 最高 0.022（饺子做法）→ 0.05 这条线正好把两者分开。
+"""
+
+MIN_TAG_MEMBERS = 1
+"""tag 至少几篇文档打了它，才用这个 tag 建语义边。
+
+⚠️ 门槛取 1（而不是 2），因为 tag 的语义是【检索方向】不是【分组】：
+   单例 tag 没有同类可连，恰恰【只能往外找】——
+   那正是"发现作者没标注的关联"最有价值的场景。
+   实测语料里 41 个 tag 有 60% 只挂 1 篇文档，
+   门槛取 2 会把它们全跳过。
+
+   ⚠️ 单例 tag 建出来的边一定是"组外边"（没有同类可连），
+      正是这套设计想要的：不靠标签，靠内容。
+"""
+
+DOC_SCORE_RATIO = 0.4
+"""doc 分低于【本 tag 最高 chunk 分】的这个比例 → 不建边。
+
+⚠️ 为什么用【相对】阈值而不是绝对值：
+   绝对阈值假设了"不同 tag 的分数可以互相比较"——【这个假设不成立】：
+   同一句式下，「权力」最高分 0.127、「资本主义」0.912，差 7 倍。
+   绝对阈值会把权力/科技/人文主义 全判死（实测：0 篇边）。
+
+   相对阈值把每个 tag 拉回【自己的刻度】上：
+   权力 → 0.127×0.4 = 0.051，5 篇邻居（全是真在谈权力的）
+   资本主义 → 0.912×0.4 = 0.365，1 篇邻居（韦伯那篇）
+
+   doc 分 = 该 doc 在【阈值之上】的 chunk 的平均分，
+   所以它天然低于 chunk 分 —— 一个 doc 只有一个 0.2 的 chunk 过线，
+   doc 分就是 0.2；一个 doc 有 5 个 0.05 的 chunk 过线，doc 分是 0.05。
 """
 
 _HEADING_ONLY = re.compile(r"^#{1,6}\s*\S.*$")
@@ -109,7 +153,7 @@ class TagEdgeBuilder:
         recall_k: int = RECALL_K,
         min_tag_score: float = MIN_TAG_SCORE,
         min_tag_members: int = MIN_TAG_MEMBERS,
-        doc_score_threshold: float = DOC_SCORE_THRESHOLD,
+        doc_score_ratio: float = DOC_SCORE_RATIO,
     ):
         self.registry = registry
         self.graph = graph
@@ -118,7 +162,7 @@ class TagEdgeBuilder:
         self.recall_k = recall_k
         self.min_tag_score = min_tag_score
         self.min_tag_members = min_tag_members
-        self.doc_score_threshold = doc_score_threshold
+        self.doc_score_ratio = doc_score_ratio
 
     # ── 懒加载（省得没用图的时候也加载模型）──────────────
     @property
@@ -226,24 +270,33 @@ class TagEdgeBuilder:
         neighbors: list[dict] = []
 
         for tag in tags:
-            cand = self._candidates(tag)
+            # ⚠️ 排除自己 —— 它自己的片段会占掉召回头名，
+            #    把阈值算歪（实测：新传的那篇自己得 0.809，别的全被切掉）
+            cand = self._candidates(tag, exclude_doc_id=doc_id)
             if not cand:
                 continue
             n_tags += 1
-            scores = cand["doc_scores"]
+            scores = dict(cand["doc_scores"])
+
             for other, score in sorted(scores.items(), key=lambda kv: -kv[1]):
                 if other == doc_id:
                     continue
-                if self.graph.add_edge(doc_id, other, KIND_SEM):
+                # ⚠️ 无论边是不是【新建的】，都要记进 neighbors ——
+                #    两个 tag 找到同一篇文档时，第二次 add_edge 会返回 False，
+                #    但那依然是有效发现（实测：科技和经济增长都找到"长周期"，
+                #    结果只有"科技"那次被记下来）。
+                added = self.graph.add_edge(doc_id, other, KIND_SEM)
+                if added:
                     n_edges += 1
-                    neighbors.append(
-                        {
-                            "tag": tag,
-                            "doc_id": other,
-                            "title": titles.get(other, other),
-                            "score": score,
-                        }
-                    )
+                neighbors.append(
+                    {
+                        "tag": tag,
+                        "doc_id": other,
+                        "title": titles.get(other, other),
+                        "score": score,
+                        "new_edge": added,
+                    }
+                )
 
         return {
             "doc_id": doc_id,
@@ -253,53 +306,78 @@ class TagEdgeBuilder:
             "neighbors": neighbors,
         }
 
-    # ── 单个 tag ──────────────────────────────────────────
-    def _candidates(self, tag: str) -> dict | None:
+    def _candidates(self, tag: str, exclude_doc_id: str | None = None) -> dict | None:
         """算出一个 tag 的【候选文档集合】：{doc_id: doc 分}。
 
         ⚠️ 这一步是【只算不连边】—— 全量重建和增量建边共用它。
            返回 None = 这个 tag 建不出边（太抽象 / 检索不到）。
+
+        ⚠️ exclude_doc_id：算【某篇文档】的邻居时要把它自己排除。
+           否则它自己的片段占掉召回头名，把阈值算歪
+           （自指污染，见 _derive 的说明）。
         """
-        # ── 1. 检索（只用 dense，避开 BM42 的字面噪声）──
-        #    ⚠️ BM42 会把参考文献里的词、示例里的词当命中
-        #       （实测 CLIP 被 tag=影评 召回，命中的是 "ZERO-SHOT CLIP"）
-        hits = self.store.search(
-            tag, limit=self.recall_k, alpha=1.0, sparse=False
-        )
+        hits, scores = self._score_hits(tag)
         if not hits:
             return None
+        return self._derive(tag, hits, scores, exclude_doc_id)
 
-        # ── 2. rerank 打分（0~1 的真相关性，能按阈值用）──
-        texts = [h["payload"].get("text", "") for h in hits]
-        scores = self.reranker.score(tag, texts)
+    # ── 从"已打分的召回结果"算出候选集（【纯计算】，不碰模型）────
+    def _derive(
+        self,
+        tag: str,
+        hits: list[dict],
+        scores: list[float],
+        exclude_doc_id: str | None = None,
+    ) -> dict | None:
+        """把打分结果变成 {doc_id: doc 分}。返回 None = 这个 tag 建不出边。
 
-        order = sorted(range(len(hits)), key=lambda i: -scores[i])
-        sorted_scores = [scores[i] for i in order]
-        sorted_doc_ids = [hits[i]["payload"].get("doc_id") for i in order]
-        sorted_texts = [texts[i] for i in order]
+        ⚠️【为什么要拆成这一步】—— 自指污染：
+           阈值是"相对本 tag 最高分"的，如果最高分来自【文档自己】，
+           阈值就被自己抬到天上，其他文档全被切掉。
+           实测：主人那篇《AI、依附性增长与人文主义的危机》通篇在谈"权力"，
+           全量重建时它的 chunk 霸占榜首（0.9），
+           阈值 0.4×0.9=0.36 → 谈权力的其他文档（0.108/0.086/0.070）全被切
+           → 一条边都没有。
 
-        # ── 3. 门槛：最高分太低 → 这个 tag 建不出好边 ──
-        if sorted_scores[0] < self.min_tag_score:
+           所以：召回 + rerank 每个 tag 只做一次（贵），
+           但【断点和阈值】要按"排除某个成员"逐个算（便宜，纯 Python）。
+           ⇒ 全量重建和增量建边的判断逻辑完全一致，
+              不会出现"上传时有边、一重建就没"（那正是老 bug 的根因）。
+        """
+        pairs = [
+            (s, h)
+            for s, h in zip(scores, hits)
+            if exclude_doc_id is None
+            or h["payload"].get("doc_id") != exclude_doc_id
+        ]
+        if not pairs:
+            return None
+        pairs.sort(key=lambda x: -x[0])
+
+        # ── 地板：最高分太低 → 这个 tag 在语料里压根不存在 ──
+        #    ⚠️ 这只是地板，真正的"谁算邻居"由下面的【相对阈值】决定。
+        if pairs[0][0] < self.min_tag_score:
             return None
 
-        # ── 4. 滤掉噪声块（纯标题的孤儿块）──
+        # ── 滤掉噪声块（纯标题的孤儿块）──
         #    ⚠️ 在【打分之后】过滤 —— 先算分，才能用 Otsu 找阈值。
         #       但它们【不参与】doc 分的计算。
         #       （实测：llava 在 4 个 tag 里误召回，全是 "## 5 Experiments" 这类）
         clean = [
-            (s, d, t)
-            for s, d, t in zip(sorted_scores, sorted_doc_ids, sorted_texts)
-            if not is_noise_chunk(t)
+            (s, h)
+            for s, h in pairs
+            if not is_noise_chunk(h["payload"].get("text", ""))
         ]
         if not clean:
             return None
-        sorted_scores = [c[0] for c in clean]
-        sorted_doc_ids = [c[1] for c in clean]
 
-        # ── 5. Otsu 阈值（哪些 chunk 算相关）──
+        sorted_scores = [c[0] for c in clean]
+        sorted_doc_ids = [c[1]["payload"].get("doc_id") for c in clean]
+
+        # ── Otsu 阈值（哪些 chunk 算相关）──
         cut = otsu(sorted_scores)
 
-        # ── 6. doc 分 = 该 doc 在阈值之上的 chunk 的平均分 ──
+        # ── doc 分 = 该 doc 在阈值之上的 chunk 的平均分 ──
         per_doc: dict[str, list[float]] = defaultdict(list)
         for i in range(min(cut.index, len(sorted_scores))):
             did = sorted_doc_ids[i]
@@ -309,61 +387,103 @@ class TagEdgeBuilder:
         doc_scores = {
             d: sum(v) / len(v) for d, v in per_doc.items() if v
         }
-        # 过线但 doc 分太低的丢掉
+
+        # ── 相对阈值：谁算邻居 ──
+        #    ⚠️ 阈值是【本 tag 最高 chunk 分】的比例，不是绝对值。
+        #       不同 tag 的绝对分差 7 倍（权力 0.127 / 资本主义 0.912），
+        #       绝对阈值会把低刻度的 tag 全判死。
+        tag_max = sorted_scores[0]
+        doc_threshold = self.doc_score_ratio * tag_max
         doc_scores = {
-            d: s for d, s in doc_scores.items() if s >= self.doc_score_threshold
+            d: s for d, s in doc_scores.items() if s >= doc_threshold
         }
 
         if not doc_scores:
             return None
 
         return {
+            "tag": tag,
             "doc_scores": doc_scores,
             "n_chunks": cut.index,
             "threshold": cut.threshold,
+            "tag_max": tag_max,
+            "doc_threshold": doc_threshold,
         }
 
+    def _score_hits(self, tag: str) -> tuple[list[dict], list[float]]:
+        """召回 + rerank（【贵】的一步，每个 tag 只做一次）。"""
+        hits = self.store.search(
+            tag, limit=self.recall_k, alpha=1.0, sparse=False
+        )
+        if not hits:
+            return [], []
+        texts = [h["payload"].get("text", "") for h in hits]
+        scores = self.reranker.score(
+            TAG_QUERY_TEMPLATE.format(tag=tag), texts
+        )
+        return hits, scores
+
     def _build_for_tag(self, tag: str, member_ids: list[str], titles: dict):
-        """处理一个 tag：检索 → rerank → Otsu → doc 分 → 建边。"""
-        cand = self._candidates(tag)
-        if not cand:
+        """处理一个 tag：检索 → rerank → 逐成员定断点 → 建边。
+
+        ⚠️ 关键：断点和阈值按【排除某个成员】逐个算（见 _derive 的自指污染说明）。
+           每个成员看到的"最高分"都是【别人的】最高分，
+           所以"最贴题的文档"不会把自己的邻居全切掉。
+        """
+        hits, scores = self._score_hits(tag)
+        if not hits:
             return None
 
-        doc_scores = cand["doc_scores"]
-        members = set(member_ids)
-        inside = {d for d in doc_scores if d in members}
-        outside = {d for d in doc_scores if d not in members}
+        members = list(member_ids)
+        member_set = set(members)
 
-        # ── 7. 建边 ──
-        #    组内 doc 之间连边（它们本来就同 tag）
-        #    组内 doc ↔ 组外 doc 连边（这是语义发现的"意外关联"）
         n_edges = 0
         n_outside = 0
         n_cross = 0
-        inside_list = sorted(inside)
-        outside_list = sorted(outside, key=lambda d: -doc_scores[d])
+        all_docs: set[str] = set()
+        outside_scores: dict[str, float] = {}
+        total_chunks = 0
+        last_threshold = 0.0
+        used_members = 0
 
-        for i in range(len(inside_list)):
-            for j in range(i + 1, len(inside_list)):
-                if self.graph.add_edge(inside_list[i], inside_list[j], KIND_SEM):
-                    n_edges += 1
-            for d in outside_list:
-                if self.graph.add_edge(inside_list[i], d, KIND_SEM):
-                    n_edges += 1
-                    n_outside += 1
-                    n_cross += 1
+        for member in members:
+            # ⚠️ 排除自己 —— 否则它自己的片段占掉召回头名，
+            #    把阈值算歪（自指污染，见 _derive）。
+            cand = self._derive(tag, hits, scores, exclude_doc_id=member)
+            if not cand:
+                continue
+            used_members += 1
+            total_chunks += cand["n_chunks"]
+            last_threshold = cand["threshold"]
+            doc_scores = cand["doc_scores"]
 
+            for other, score in doc_scores.items():
+                if other == member:
+                    continue
+                all_docs.add(other)
+                if other not in member_set:
+                    outside_scores[other] = max(outside_scores.get(other, 0.0), score)
+                if self.graph.add_edge(member, other, KIND_SEM):
+                    n_edges += 1
+                    if other not in member_set:
+                        n_outside += 1
+                        n_cross += 1
+
+        if used_members == 0:
+            return None
+
+        outside_list = sorted(outside_scores, key=lambda d: -outside_scores[d])
         return {
             "tag": tag,
-            "n_members": len(member_ids),
-            "n_chunks": cand["n_chunks"],
-            "threshold": cand["threshold"],
-            "n_docs": len(doc_scores),
-            "n_outside": len(outside),
+            "n_members": len(members),
+            "n_chunks": total_chunks,
+            "threshold": last_threshold,
+            "n_docs": len(all_docs),
+            "n_outside": len(outside_list),
             "n_edges": n_edges,
             "n_cross": n_cross,
             "top_outside": [
-                {"doc_id": d, "title": titles.get(d, d), "score": doc_scores[d]}
+                {"doc_id": d, "title": titles.get(d, d), "score": outside_scores[d]}
                 for d in outside_list[:5]
             ],
         }

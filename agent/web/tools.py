@@ -88,10 +88,13 @@ def search(queries: list[str]) -> str:
     information.
 
     Args:
-        queries: 2-3 concrete search queries for this round. Write short keyword
-            queries, not full questions. Add the standard English term when the
-            topic has one (a Chinese topic often has an English name). Cover
-            different angles each round instead of repeating the same one.
+        queries: 2-3 search queries, each one a separate string in the array.
+            Example: ["Marquez Nobel Prize speech 1982", "Carpentier Kingdom of this World prologue"]
+            - One query PER ARRAY ELEMENT. Do NOT join several queries into one
+              string ("foo bar baz" as a single element searches badly).
+            - Short keyword queries, not full questions.
+            - Add the English name when a Chinese topic has one.
+            - Cover a different angle each round instead of repeating the last one.
     """
     # 真正执行在 nodes.run_tools 里（那里才知道 source_offset 和预算）。
     # 这里的函数体只在被独立绑定时兜底用。

@@ -12,6 +12,7 @@ venv/
 data/
 models/
 vendor/
+scripts/
 *.sqlite
 *.sqlite3
 

@@ -1,6 +1,6 @@
 """父子块切分器。
 
-**参考实现**：`agentic-rag-for-dummies-main/project/document_chunker.py`（191 行）
+**参考实现**：结构化 Markdown 切分器
 本文件是它的移植 + 3 处改动，改动理由都写在对应位置。
 
 参考实现的 5 步：

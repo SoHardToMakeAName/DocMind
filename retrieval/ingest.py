@@ -2,7 +2,7 @@
 
 【两条路径在这里汇合】
   · RAG 路径：父块 → parent_store/{doc_id}/{parent_id}.json；子块 → Qdrant
-  · 图搜索路径：文档 → registry.sqlite（等 Day 3 接建边器）
+  图搜索路径：文档 → registry.sqlite
 
 【ingest 是增量操作】
 已经入库的文档**不会再切一次** —— 按路径跳过。
@@ -28,7 +28,7 @@ RESERVED_NAMES = {"tags.txt"}
 """主人的 tag 清单文件，不是文档。
 
 ⚠️ 它就在 documents 目录下，会被当成 .txt 文档入库 ——
-   实测踩过：注册表里多出一篇叫 "tags.txt" 的"文档"。
+   注册表里会多出一篇叫
 """
 
 
@@ -56,10 +56,23 @@ def new_doc_id() -> str:
 
 
 def list_documents(documents_dir: Path) -> list[Path]:
-    """递归列出所有可入库的文件（跳过 README、隐藏文件、主人的 tags.txt）。"""
+    """递归列出所有可入库的文件（跳过 README、隐藏文件、主人的 tags.txt、测试目录）。
+
+    ⚠️ 【下划线开头的目录必须跳过】——
+       开发时会在 documents/ 下建 _synthetic/ 放测试样本
+       （验显式链接边、验表格解析…）。
+       如果把它们当真文档入库了，它们就会【参与检索、抢走真实文档的位置】：
+       正文里直接写着"韦伯的三种正当性类型：传统型、卡里斯玛型、法定型"的文件
+       对 query"韦伯说的三种正当性分别是什么？"拿到 **0.998 分霸占 top1**，
+       答案就去引用一篇叫"测试笔记 B"的合成文件 —— 看着特别不相关。
+    """
     files = []
     for path in sorted(documents_dir.rglob("*")):
         if not path.is_file():
+            continue
+        # ⚠️ 相对路径里任意一段以 "_" 开头 → 测试目录，跳过
+        rel = path.relative_to(documents_dir)
+        if any(part.startswith("_") for part in rel.parts[:-1]):
             continue
         if path.suffix.lower() not in SUPPORTED_SUFFIXES:
             continue
@@ -158,7 +171,7 @@ def _update_graph(
         所以不能"每加一篇就重建全图"。
 
         全量重建只在两种时候发生：
-          ① 主人手动（scripts/rebuild_graph.py 或 CLI 的 /rebuild）
+          ① 主人手动（CLI 的 /rebuild）
           ② 文档数比上次全量重建时增长了 10%（config.GRAPH_REBUILD_GROWTH）
              —— 增量建边只管新文档，老文档之间的边会越来越旧，
                 定期全量重建一次把它们刷新掉
@@ -305,7 +318,7 @@ def _ingest_one(
 
     # ⚠️ tag 的来源有两个：文件 frontmatter（自动）和 tags.txt（主人手工打）。
     #    重新入库时 frontmatter 可能没有 tag —— 这时候要【保住手工打的 tag】，
-    #    否则 force 重建一次索引，主人辛辛苦苦打的 tag 全没了（实测踩过）。
+    #    否则 force 重建一次索引，用户打的 tag 全没了。
     file_tags = list(parsed.frontmatter.get("tags") or [])
     if file_tags:
         tags = file_tags

@@ -1,8 +1,12 @@
-# DocMind dependency lock (Python 3.12 / Windows x64)
-# torch is a LOCAL CUDA wheel - PyPI has no +cu Windows build.
-#   vendor/torch-2.11.0+cu128-cp312-cp312-win_amd64.whl
-#   get it via: bash scripts/setup_env.sh  (see README for the parallel-range command)
-# install: uv pip install --python .venv -r requirements.lock.txt
+# DocMind dependency lock (Python 3.12)
+#
+# torch 不在这份锁定列表里：Windows 上 PyPI 只有 CPU 版，
+# CUDA 版要单独从 PyTorch 官方源装。顺序是【先 torch，后本文件】：
+#
+#   uv pip install --python .venv --index-url https://download.pytorch.org/whl/cu128 torch==2.11.0
+#   uv pip install --python .venv -r requirements.lock.txt
+#
+# 详见 README「安装依赖」。
 aiosqlite==0.22.1
 annotated-doc==0.0.7
 annotated-types==0.8.0
@@ -90,6 +94,7 @@ pymupdf==2.1
 pymupdf-layout==2.1
 pymupdf4llm==2.1
 python-dateutil==4.0.0
+python-dotenv==1.2.4
 python-multipart==0.0.34
 pytz==2026.6
 pywin32==312
@@ -121,7 +126,7 @@ threadpoolctl==3.8.0
 tiktoken==0.14.0
 tokenizers==0.23.3
 tomlkit==0.14.0
-torch @ file:///D:/code/MyLittleProject/docmind/vendor/torch-2.11.0+cu128-cp312-cp312-win_amd64.whl
+torch==2.11.0
 tqdm==4.70.1
 transformers==5.24.0
 truststore==0.10.5

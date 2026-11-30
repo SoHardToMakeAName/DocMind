@@ -1,7 +1,7 @@
 """全局配置。
 
 所有阈值/路径集中在这里，其他模块不硬编码常量。
-（理由：Day 6 要用评测集反推阈值、Day 7 要调进化门禁）
+（理由：阈值要靠评测集反推，进化门禁要靠它调）
 """
 import os
 from pathlib import Path
@@ -82,21 +82,23 @@ GRAPH_MAX_HITS = 5
 SEM_RECALL_K = 50
 """tag 语义建边时，每个 tag 召回多少 chunk（rerank 之前）。"""
 
-SEM_MIN_TAG_SCORE = 0.3
+SEM_MIN_TAG_SCORE = 0.05
 """tag 最高分低于这个值 → 跳过这个 tag，不建边。
 
-⚠️ 这是一道【门槛】，不是排序规则：
-   有些 tag 太抽象（例："权力" 最高分只有 0.064），rerank 根本匹配不上
-   —— 这种 tag 建出来的边全是噪声。
-   具体概念的 tag（多模态 0.943 / 极权主义 0.961）才建得出好边。
+⚠️ 这是一道【地板】，不是排序规则：
+   它只负责挡"这个 tag 在整个语料里压根不存在"（整片长尾）。
+   真正决定"谁算邻居"的是 DOC_SCORE_RATIO（相对阈值）——
+   不同 tag 的绝对分差 7 倍，绝对阈值不可用。
+
+⚠️ 权威定义在 retrieval/semantic_edges.py（MIN_TAG_SCORE / DOC_SCORE_RATIO），
+   这里只是留个镜像方便查。
 """
 
-SEM_DOC_SCORE_THRESHOLD = 0.1
-"""doc 分低于这个值 → 不建边。
+SEM_DOC_SCORE_THRESHOLD = 0.4
+"""doc 分低于【本 tag 最高 chunk 分】的这个比例 → 不建边。
 
-doc 分 = 该 doc 在【Otsu 阈值之上】的 chunk 的平均分。
-所以它天然低于 chunk 分 —— 一个 doc 只有一个 0.2 的 chunk 过线，
-doc 分就是 0.2；一个 doc 有 5 个 0.05 的 chunk 过线，doc 分是 0.05。
+⚠️ 这是【相对阈值】，不是绝对值 —— 见 retrieval/semantic_edges.py
+   的 DOC_SCORE_RATIO（那里有完整的依据）。
 """
 
 PPR_ALPHA = 0.85
@@ -148,7 +150,7 @@ PARENT_STORE_DIR = Path(os.getenv("PARENT_STORE_DIR", str(DATA_DIR / "parent_sto
 # ── 切分参数（父子块）───────────────────────────────────
 CHILD_CHUNK_SIZE = 500
 CHILD_CHUNK_OVERLAP = 100
-"""子块：照抄 agentic-rag-for-dummies 的参数。"""
+"""子块：参照参考实现的参数。"""
 
 MIN_PARENT_SIZE = 1000
 MAX_PARENT_SIZE = 2500
@@ -216,12 +218,12 @@ EMBEDDING_MODEL_PATH = Path(
 )
 """本地嵌入模型目录（不联网）。"""
 
-# ── 信号采集（Day 7 自进化的燃料）────────────────────────
+# ── 信号采集（自进化的燃料）────────────────────────
 SIGNAL_DB_PATH = os.getenv(
     "SIGNAL_DB_PATH",
     str(Path(__file__).resolve().parent / "data" / "signals.sqlite"),
 )
-"""轨迹库路径。数据在这里落盘 —— Day 6 评测和 Day 7 自进化都读它。
+"""轨迹库路径。数据在这里落盘 —— 评测和自进化都读它。
 
 ⚠️ 必须【在线埋点】：轨迹是当时的行为记录，事后没法从状态反推。
 """
@@ -248,10 +250,10 @@ QA_MAX_CHARS = 6000
 """一次总结最多喂给 LLM 多少字的对话内容。"""
 
 QA_SAVE_HINT = os.getenv("QA_SAVE_HINT", "1") not in ("0", "false", "False")
-"""⚠️ 【已废弃】原来是在【程序里】给答案追加一句"可以把这轮存成文档"。
+"""【已废弃，只为兼容旧的环境变量】
 
-现在改成【让模型自己判断】（见 agent/main/prompts.py 的 MODEL_PROMPT）：
-程序只知道"这轮有没有引用"，不知道"用户是不是要换话题了" ——
+现在由【模型自己判断】该不该把这轮存成文档（见 agent/main/prompts.py 的 MODEL_PROMPT）：
+程序只知道"这轮有没有引用"，判断不了"用户是不是要换话题了" ——
 模型能读懂对话，判断"这轮是不是告一段落"。
 """
 

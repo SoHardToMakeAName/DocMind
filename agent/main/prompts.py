@@ -1,6 +1,6 @@
 """Prompt 集中管理。
 
-参考：agentic-rag-for-dummies-main/project/rag_agent/prompts.py
+参考：agentic-rag-for-dummies 的提示词组织方式
 （那个项目用 6 个 prompt 常量 + YAML 化配置，本项目先从常量起步）
 
 ⚠️ DeepSeek 的 json_object 模式要求 prompt 里出现 "json" 字样，
@@ -80,6 +80,15 @@ When the retrieved material does NOT cover the question:
 
 Never invent facts about the user's documents. Cite only source ids that appear in
 the search results below.
+
+When the sources include both original documents and saved Q&A records
+(marked 【历史问答记录】 in the source list), ground the answer in the original
+documents. A saved record is a secondhand summary of an earlier conversation:
+it may be out of date, and it may have compressed away details that the
+documents still have. Reach for a saved record when it is the only place the
+answer lives — for instance when the user is asking what was said or concluded
+in an earlier conversation — and when you do, say plainly that it comes from a
+saved record rather than from the document itself.
 
 After the answer, list the sources you actually used, in exactly this format
 (omit the section entirely if you used no sources):

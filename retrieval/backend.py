@@ -14,9 +14,9 @@
     ④ 断层：按父块分数的"断崖"决定保留几个（见 rerank.cut_by_gap）
     ⑤ 回溯：按 parent_id 取父块全文（small-to-big）
 
-⚠️ 为什么断层在【父块层】而不是子块层（实测）：
+⚠️ 为什么断层在【父块层】而不是子块层：
     子块层切 → 同一父块的多个子块会【重复占名额】，候选池多样性被吃掉。
-    实测「怎么做 RAG 的向量检索」：
+    以「怎么做 RAG 的向量检索」为例：
         子块层：8 个名额被 3 个父块瓜分 → 只剩 5 个父块
         父块层：同样 8 个名额 → 8 个不同父块
     先聚合再断层，父块分数 = 该父块内命中子块的最大分（small-to-big 的语义没变：
@@ -237,6 +237,112 @@ def retrieve_by_doc_ids(
     return results
 
 
+def is_qa_doc(doc_id: str) -> bool:
+    """这篇文档是不是【QA 文档】（用户保存过的问答记录）。
+
+    ⚠️ 判据是【路径】而不是 tag ——
+       主人的决定：QA 文档【不打 tag】（tag 是给内容分类用的，
+       QA 是"指针"，不该参与 tag 语义建边）。
+       而且 qa 边是无向的，从边本身分不出谁是 QA 谁是原始文档
+       → 只能靠"它是不是在 qa/ 目录下"来判断。
+    """
+    from retrieval.registry import DocRegistry
+
+    row = DocRegistry().get(doc_id)
+    if not row:
+        return False
+    return (row.get("path") or "").startswith("qa/")
+
+
+def qa_doc_ids_of(hits: list[dict]) -> list[str]:
+    """这些命中里，哪些是 QA 文档（按注册表里的路径判断）。
+
+    ⚠️ QA 文档 = 用户保存过的问答记录，落在 documents/qa/ 下。
+       判据是路径而不是 tag —— 主人的决定：QA 不打 tag
+       （tag 是给内容分类用的，QA 是"指针"，不该参与 tag 语义建边）。
+    """
+    from retrieval.registry import DocRegistry
+
+    registry = DocRegistry()
+    out: list[str] = []
+    for h in hits or []:
+        did = h.get("doc_id")
+        if not did or did in out:
+            continue
+        row = registry.get(did)
+        if row and (row.get("path") or "").startswith("qa/"):
+            out.append(did)
+    return out
+
+
+def expand_qa_hits(
+    query: str,
+    hits: list[dict],
+    max_hits: int = 5,
+    max_qa: int = 3,
+) -> list[dict]:
+    """命中 QA 文档 → 顺着它的 qa 边找到【当初引用的原始文档】→ 重新检索。
+
+    ⚠️ 为什么需要这一步（二轮 RAG）：
+       QA 文档天然更容易被检索命中 ——
+         ① 它正文第一行就是「## Q: 主人的原话」，和 query 同构 → dense 必中
+         ② 它短、单一主题 → rerank 给它的分数天然高
+         ③ 它通过 qa 边连着一堆原始文档 → 图上是 hub → 图搜索也会捞回它
+       文档多了以后，一半的引用会变成"引用二手总结"
+       （LLM 总结时的错误被固化进 QA 文档，之后每次引用都在传播它）。
+
+    ⇒ 所以命中 QA 之后：**借它的"文档范围"，不用它的"答案"** ——
+       顺着 qa 边拿到当初引用的原始文档，
+       用【当前 query】在那几篇里重新定位段落。
+       （不用 QA 里的旧段落：它对应的是旧问题，可能是同一主题的另一个切面）
+
+    ⚠️ 展开是【追加】不是【替换】——
+       QA 当初引用的文档，对当前 query 不一定是最优的
+       （原问题问 A，现在问 B）。所以原检索结果保留，展开的并进去。
+
+    返回：追加的 hits（原始文档的命中）。
+    """
+    from retrieval.doc_graph import get_graph
+
+    if not hits:
+        return []
+
+    # ── 1. 哪些命中是 QA 文档 ──
+    qa_doc_ids = qa_doc_ids_of(hits)
+    if not qa_doc_ids:
+        return []
+    qa_doc_ids = qa_doc_ids[:max_qa]
+
+    # ── 2. 顺 qa 边找原始文档 ──
+    graph = get_graph()
+    origin_ids: list[str] = []
+    for qid in qa_doc_ids:
+        for other in graph.neighbors_by_kind(qid, "qa"):
+            # ⚠️ qa 边是无向的 → 邻居里可能也有 QA 文档（QA 引用 QA），要排掉
+            if other in origin_ids or is_qa_doc(other):
+                continue
+            origin_ids.append(other)
+    if not origin_ids:
+        return []
+
+    # ── 3. 在这些原始文档里，用当前 query 重新检索 ──
+    expanded = retrieve_by_doc_ids(query, origin_ids, max_hits=max_hits)
+    if not expanded:
+        return []
+
+    # ── 4. 去重（已经在结果里的段落不要重复）──
+    seen = {(h.get("doc_id"), h.get("child_id")) for h in hits if h.get("child_id")}
+    seen |= {(h.get("doc_id"), h.get("child_id")) for h in hits if not h.get("child_id")}
+    out = []
+    for h in expanded:
+        key = (h.get("doc_id"), h.get("child_id"))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(h)
+    return out
+
+
 def read_parent(parent_id: str) -> dict | None:
     """按 parent_id 读父块全文。
 
@@ -341,10 +447,31 @@ def delete_document(doc_id: str) -> dict:
     #    ⚠️ 必须用【已有的单例】，不能新建 VectorStore ——
     #       嵌入式 Qdrant 的存储目录被一个 client 占着，
     #       第二个 client 打开会报 "already accessed by another instance"。
+    #
+    #    ⚠️【失败就【不要删注册表】】——
+    #       嵌入式 Qdrant 同一时刻只能被一个进程打开，
+    #       所以在【另一个 GUI/CLI 正开着】的时候删文档，向量这一步会失败。
+    #       如果这时还把注册表删了，就留下一地【幽灵向量】：
+    #       向量还在索引里、注册表里已经没这篇文档了 →
+    #       检索会召回它（标题显示成一个 doc_id），建边也会把它当邻居连上。
+    #       文档被删后重新上传会换 doc_id，
+    #       旧 doc_id 的 5 个 chunk 永远留在索引里。
     try:
         removed["vectors"] = bool(get_store().delete_by_doc_id(doc_id))
     except Exception as exc:  # noqa: BLE001
         error = f"向量删除失败：{exc}"
+        return {
+            "ok": False,
+            "doc_id": doc_id,
+            "removed": removed,
+            "error": (
+                f"{error}\n"
+                "注册表【没有删】—— 因为向量没删干净，删了就留下幽灵向量。\n"
+                "请关掉其它正在运行的 DocMind 进程（GUI/CLI）再删一次。"
+                "还是不行的话，备份后删掉 data/qdrant 和 data/registry.sqlite，"
+                "再重新导入文档（会丢掉已有的全部索引）。"
+            ),
+        }
 
     # 3. 图上的边
     try:

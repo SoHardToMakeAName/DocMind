@@ -80,6 +80,19 @@ The material is NOT sufficient either if the question turned out to depend on
 information only the user has — then 【缺口】 should ask the user for it and
 the parent agent will ask.
 
+## When a source is a saved Q&A record
+
+Some sources are marked 【历史问答记录】 — they are summaries of past conversations
+that the user chose to keep, not the original material. They are secondhand: a
+previous summary of a document, possibly written when that document said something
+different.
+
+Prefer the original documents whenever the same ground is covered by them. Cite a
+【历史问答记录】 when it is the only place the answer lives — for instance when the
+user is asking what was concluded in an earlier conversation. When you do rely on
+one, say plainly that it is a record of an earlier answer rather than the
+document itself.
+
 ## When a retrieved excerpt is not enough
 
 Some material is only an EXCERPT — the sentences that matched the query — with

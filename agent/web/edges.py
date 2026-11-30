@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import Literal
 
+from agent.message_guard import effective_tool_calls
 from agent.web.state import WebState
 
 Route = Literal["tools", "plan", "finalize", "end"]
@@ -27,7 +28,11 @@ def route_after_plan(state: WebState, max_rounds: int) -> Route:
     """
     msgs = state.get("msgs", [])
     last = msgs[-1] if msgs else None
-    calls = getattr(last, "tool_calls", None) or []
+    # 必须用 effective_tool_calls（解析成功的 + 原始的）：
+    #    参数不合规范时 LangChain 解析不出来，那次调用仍在消息里。
+    #    这里要是看不见它，就会误判成"模型没调工具"→ 走 finalize，
+    #    而那次调用会被一起发回 API → 被拒收。
+    calls = effective_tool_calls(last) if last is not None else []
 
     if not calls:
         return "finalize"

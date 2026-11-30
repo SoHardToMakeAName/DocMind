@@ -49,25 +49,43 @@ from retrieval.qa_docs import (  # noqa: E402
 # 对话
 # ═══════════════════════════════════════════════════════════
 def _decorate(messages: list[dict], selected: list[int]) -> list[dict]:
-    """给每条消息加上"⭐ 保留"选项 —— 用户直接在【对话里】勾选。
+    """把"这条被选中了"标出来 —— 选中的消息前面加一个 ✅。
 
-    ⚠️ 为什么用 Gradio 的 message options：
-       Chatbot 的每条消息可以带 options（可点的选项），
-       点它会触发 option_select 事件（带 message index 和 option value）——
-       这就是"微信式多选聊天信息"的正解：
-       选项就长在消息旁边，不用另开一个列表。
+    ⚠️ 为什么【不用】Gradio 的 message options 做逐条勾选：
+       options 的设计意图是"最后一条消息的建议回复"，
+       不是"每条消息的勾选框"——
+       Gradio 6 的前端只取【最后一条】消息的 options：
 
-    ⚠️ 决策痕迹那种折叠消息（带 metadata 的）不给选项 ——
+           je = n(() => {
+               let e = C(Q)[C(Q).length - 1];   // ← 只看最后一条
+               if (e[0].role === 'assistant')
+                   return e[e.length - 1].options;
+           });
+
+       所以在 Chatbot 里放 options，界面上只会出现【一个】⭐ 按钮
+       （挂在最后一条消息下面），前面的消息一个都没有 ——
+       根本没法"一条一条地选"。
+
+    ⚠️ 逐条勾选改用 chat.select 事件（点消息气泡本身）：
+       前端把消息在数组里的位置放进 index：
+
+           {role: e.role, content: {type:`text`, index: r, ...}}
+
+       而 select 事件带的就是这个 index
+       （te(e,t){ s.onselect?.({index: t.index, value: t.content}) }）
+       —— 正好就是"点第几条"。
+
+    ⚠️ 决策痕迹那种折叠消息（带 metadata 的）不给勾选 ——
        那是过程，不是对话内容，存进文档没意义。
     """
     out = []
     sel = set(selected or [])
     for i, m in enumerate(messages or []):
         m = dict(m)
-        if not m.get("metadata") and (m.get("content") or "").strip():
-            m["options"] = [
-                {"value": str(i), "label": "✅ 已选" if i in sel else "⭐ 保留"}
-            ]
+        if i in sel and not m.get("metadata"):
+            content = m.get("content") or ""
+            if content.strip():
+                m["content"] = "✅ " + content
         out.append(m)
     return out
 
@@ -176,32 +194,39 @@ def _cited_doc_ids(items: list[dict], answer: str) -> list[str]:
 
 
 def toggle_select(sel: gr.SelectData, history, selected):
-    """点消息旁边的 ⭐ → 选中/取消选中这条记录。
+    """点消息气泡 → 选中 / 取消选中这条记录。
 
     ⚠️ 【sel 必须标 gr.SelectData】——
        Gradio 只有在参数【带类型标注】时才把事件数据注入进来
        （gradio/helpers.py: `issubclass(type_hint, EventData)`），
-       没标注的话 sel 拿到的是"输入列表"（聊天记录），
-       点一下就报 'list' object has no attribute 'value'。
+       没标注的话 sel 拿到的是"输入列表"（聊天记录），点一下就崩。
 
-    ⚠️ 点击选项会把选项文字填进输入框（Gradio 的"建议回复"行为），
-       所以这里顺手把输入框清空。
+    ⚠️ sel.index 就是【消息在数组里的位置】——
+       前端渲染每条消息时给它带上 index（见 _decorate 的说明），
+       而我给 Chatbot 的数组和 history 是【一一对应】的
+       （_decorate 只加前缀，不增删消息）→ 下标可以直接用。
+
+    ⚠️ 决策痕迹（带 metadata 的）是"过程"，不给选。
     """
     try:
-        idx = int(sel.value)
+        idx = int(sel.index)
     except (AttributeError, TypeError, ValueError):
         idx = -1
 
+    history = list(history or [])
     selected = list(selected or [])
-    if idx >= 0:
-        if idx in selected:
+
+    if 0 <= idx < len(history):
+        if history[idx].get("metadata"):
+            # 决策痕迹 —— 过程，不给选
+            pass
+        elif idx in selected:
             selected.remove(idx)
         else:
             selected.append(idx)
         selected = sorted(selected)
 
-    history = list(history or [])
-    return _decorate(history, selected), history, selected, ""
+    return _decorate(history, selected), history, selected
 
 
 USED_SECTION = chat_core.USED_SECTION
@@ -229,6 +254,33 @@ def _strip_used_section(answer: str) -> str:
     if kept:
         out += "\n\n" + "\n".join(kept).strip()
     return out
+
+
+def update_picked(history, selected) -> str:
+    """状态条：现在选中了哪几条。
+
+    ⚠️ 用 selected.change 事件驱动（而不是每次 respond 都塞一遍）——
+       这样不管选中状态是谁改的（点气泡 / 清空 / 开新会话），它都会跟着更新。
+    """
+    history = list(history or [])
+    selected = [int(i) for i in (selected or [])]
+    if not selected:
+        return "<span style='color:#94a3b8;font-size:12.5px'>（还没选。点消息气泡就能勾选它，再点取消）</span>"
+
+    bits = []
+    for k, i in enumerate(selected[:4]):
+        if not (0 <= i < len(history)):
+            continue
+        m = history[i]
+        who = "你" if m.get("role") == "user" else "它"
+        preview = (m.get("content") or "").replace("\n", " ").strip()[:26]
+        bits.append(f"{who}：{preview}")
+    more = "" if len(selected) <= 4 else f" …等 {len(selected)} 条"
+    return (
+        f"<span style='color:#4f46e5;font-size:12.5px'>"
+        f"✅ 已选 {len(selected)} 条　{'　·　'.join(bits)}{more}"
+        f"</span>"
+    )
 
 
 def _sources_block(items: list[dict], answer: str = "") -> str:
@@ -259,7 +311,11 @@ def _sources_block(items: list[dict], answer: str = "") -> str:
                 head += f"　{s['path']}"
             lines.append(head)
             if s.get("snippet"):
-                lines.append(f"　　{s['snippet'].replace(chr(10), ' ')[:100]}…")
+                # ⚠️ 摘录 = 【命中的那个子块】的原文（不是父块全文）。
+                #    给 160 字：100 字常常刚截到块首（标题/目录行），
+                #    看着像不相关；160 字基本能看到命中的那句。
+                snip = s["snippet"].replace(chr(10), " ").strip()
+                lines.append(f"　　{snip[:160]}" + ("…" if len(snip) > 160 else ""))
         rest = len(items) - len(used)
         if rest > 0:
             lines.append(f"（本次检索到 {len(items)} 篇材料，其中 {len(used)} 篇被引用）")
@@ -473,7 +529,7 @@ def build_ui():
             """
 <div id="docmind-header">
   <h1>DocMind · 个人文档助手</h1>
-  <p>本地文档检索 + 联网搜索 + 文档关系图　|　点消息旁的 ⭐ 选中它，再点「💾 保存对话记录」　|　命令：/listdoc /deldoc /rebuild /state /new</p>
+  <p>本地文档检索 + 联网搜索 + 文档关系图　|　点消息气泡即可勾选（再点取消），然后点「💾 保存对话记录」　|　命令：/listdoc /deldoc /rebuild /state /new</p>
 </div>
 """,
             elem_id="docmind-header-wrap",
@@ -484,6 +540,10 @@ def build_ui():
             label="对话",
             placeholder="问点你文档里的东西吧……（回车发送；命令用 / 开头）",
             elem_id="docmind-chat",
+            # ⚠️【必须 False】Gradio 6 默认 True = 把连续的同角色消息
+            #    合并进【同一个气泡】—— 主人看到的就是"所有对话记录都在一个块里"。
+            #    False = 每条消息一个独立气泡（微信那样一条一条）。
+            group_consecutive_messages=False,
         )
 
         with gr.Row():
@@ -516,6 +576,15 @@ def build_ui():
                 "💾 保存对话记录", variant="primary", scale=1, min_width=140
             )
 
+        # ── 已选记录的状态条（比在聊天里塞提示更不打扰）──
+        with gr.Row():
+            picked = gr.Markdown(
+                "<span style='color:#94a3b8;font-size:12.5px'>"
+                "（还没选。点消息气泡就能勾选它，再点取消）</span>",
+                scale=6,
+            )
+            clear_btn = gr.Button("清空选择", scale=1, min_width=90)
+
         # ⚠️ tag 是【语义建边的唯一入口】——
         #    不打 tag 的文档在图上就是孤岛（图搜索对它完全无效）。
         #    上传时顺手打几个 tag，入库后会按这些 tag 重新建它的边。
@@ -540,15 +609,27 @@ def build_ui():
             inputs=[msg, history, thread_id, selected, cited],
             outputs=[chat, msg, history, thread_id, selected, cited],
         )
-        # ⭐ 点消息旁边的选项 → 选中/取消选中这条记录
+        # ⭐ 点消息气泡 → 选中/取消选中这条记录（微信式多选）
         #    ⚠️ inputs 里【不要放 chat】——
         #    Gradio 传的是"组件的值"，多放一个就多传一个参数，
         #    而事件数据是插在最前面的（SelectData 在第 0 位）。
         #    这里只需要 history（原始消息）+ selected。
-        chat.option_select(
+        chat.select(
             toggle_select,
             inputs=[history, selected],
-            outputs=[chat, history, selected, msg],
+            outputs=[chat, history, selected],
+        )
+        # "清空选择"
+        clear_btn.click(
+            lambda h, s: (_decorate(h, []), h, []),
+            inputs=[history, selected],
+            outputs=[chat, history, selected],
+        )
+        # 选中状态变了 → 状态条跟着变
+        #    ⚠️ 用 .change 而不是每次 respond 都塞一遍 ——
+        #    这样不管选中状态是谁改的（点气泡 / 清空 / 开新会话）它都会更新。
+        selected.change(
+            update_picked, inputs=[history, selected], outputs=[picked]
         )
         upload.change(do_upload, inputs=[upload, upload_tags], outputs=[status])
         upload_btn.click(do_upload, inputs=[upload, upload_tags], outputs=[status])

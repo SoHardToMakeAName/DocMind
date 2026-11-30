@@ -17,8 +17,15 @@ from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from agent.doc.prompts import ANSWER_PROMPT, ROUTER_PROMPT
 from agent.doc.state import DocState
 from agent.doc.tools import DOC_TOOLS, read_parent as read_parent_tool
+from agent.message_guard import effective_tool_calls, ensure_tool_calls_answered
 from evolution.signals import record
-from retrieval.backend import read_parent, retrieve_by_doc_ids, retrieve_local
+from retrieval.backend import (
+    expand_qa_hits,
+    qa_doc_ids_of,
+    read_parent,
+    retrieve_by_doc_ids,
+    retrieve_local,
+)
 from retrieval.doc_graph import personalized_pagerank
 
 
@@ -69,7 +76,23 @@ def rag_search(state: DocState) -> dict:
     source_offset = state.get("source_offset", 0)
     hits = retrieve_local(query)
 
+    # ⚠️ 二轮 RAG：命中 QA 文档 → 顺着它的 qa 边找到当初引用的原始文档
+    #    → 用【当前 query】在那几篇里重新检索。
+    #    理由见 retrieval/backend.expand_qa_hits 的说明：
+    #    QA 是"过去的问答摘要"，和 query 同构 → 检索上天然占优，
+    #    文档一多就会被大量引用 → 答案变成二手的。
+    #    借它的"文档范围"，不用它的"答案"。
+    expanded = expand_qa_hits(query, hits)
+    if expanded:
+        # ⚠️ 展开的原始文档排在【前面】——
+        #    S 号是按 hits 顺序编的，前面的先被模型看到；
+        #    把一手材料放在前面，模型自然优先引用它们。
+        hits = expanded + hits
+    # ⚠️ 再统一把 QA 挪到最后（结构层保险，见 _qa_last 的说明）
+    hits = _qa_last(hits)
+
     sources: list[dict] = []
+    qa_ids = set(qa_doc_ids_of(hits))
     for i, hit in enumerate(hits):
         sources.append(
             {
@@ -83,6 +106,9 @@ def rag_search(state: DocState) -> dict:
                 "page_no": hit.get("page_no"),
                 "snippet": hit.get("snippet", ""),
                 "score": hit.get("score"),
+                # ⚠️ 这条是不是【历史问答记录】——
+                #    模型靠它判断"优先引用原始文档"（见 ANSWER_PROMPT）。
+                "is_qa": hit.get("doc_id", "") in qa_ids,
             }
         )
 
@@ -122,7 +148,7 @@ def graph_search(
        不告诉你"哪一段相关" —— 还得进那篇文档里检索。
 
     ⚠️ 图上没边（孤岛）时，PPR 只返回 anchor 自己 → 这一步等于空转。
-       这不是 bug，是图的真实状态（实测 88% 孤岛率）。
+       这不是 bug，是图的真实状态（孤岛率很高）。
     """
     hits = state.get("hits", [])
     source_offset = state.get("source_offset", 0)
@@ -191,7 +217,18 @@ def graph_search(
         max_hits=max_hits,
     )
 
+    # ⚠️ 二轮 RAG（图搜索侧）：
+    #    图上 QA 文档通过 qa 边连着它引用的原始文档 → 它自己是"中间节点"，
+    #    命中它不能停在那儿（那等于扩散到一篇二手总结），
+    #    得顺着 qa 边再走一步到原始文档。
+    if graph_hits:
+        expanded = expand_qa_hits(state.get("query", ""), graph_hits)
+        if expanded:
+            graph_hits = expanded + graph_hits
+        graph_hits = _qa_last(graph_hits)
+
     sources: list[dict] = []
+    graph_qa_ids = set(qa_doc_ids_of(graph_hits))
     for i, hit in enumerate(graph_hits):
         sources.append(
             {
@@ -203,6 +240,8 @@ def graph_search(
                 "page_no": hit.get("page_no"),
                 "snippet": hit.get("snippet", ""),
                 "score": hit.get("score"),
+                # ⚠️ 同 rag_search —— 历史问答记录要标出来
+                "is_qa": hit.get("doc_id", "") in graph_qa_ids,
             }
         )
 
@@ -283,17 +322,33 @@ def answer(
 
     llm_with_tools = llm.bind_tools(DOC_TOOLS)
     for round_no in range(max_read_rounds):
-        ai_msg = llm_with_tools.invoke(messages)
+        # ⚠️ 发给 API 之前过一遍守卫：历史里只要有一条 tool_call 没人应答，
+        #    DeepSeek 直接 400（"insufficient tool messages following
+        #    tool_calls message"）。守卫替漏掉的那条补上兜底应答。
+        ai_msg = llm_with_tools.invoke(ensure_tool_calls_answered(messages))
 
-        calls = getattr(ai_msg, "tool_calls", None) or []
+        # ⚠️ 用 effective_tool_calls（解析后的 + 原始的）——
+        #    模型参数不合 schema 时解析结果是空的，
+        #    但原始调用还在 additional_kwargs 里 —— 那次调用也得应答，
+        #    不然它悬空 → API 400。
+        calls = effective_tool_calls(ai_msg)
         if not calls:
             break
 
         messages.append(ai_msg)
         for call in calls:
             parent_id = (call.get("args") or {}).get("parent_id", "")
+            # ⚠️ 模型偶尔会把 parent_id 传成别的类型（列表/数字），
+            #    一律转成字符串再调工具，免得整个节点抛异常。
+            if not isinstance(parent_id, str):
+                parent_id = str(parent_id)
             # ⚠️ StructuredTool 用 .invoke()，没有 .fn 属性
-            text = read_parent_tool.invoke({"parent_id": parent_id})
+            try:
+                text = read_parent_tool.invoke({"parent_id": parent_id})
+            except Exception as exc:  # noqa: BLE001
+                # ⚠️ 工具执行失败【必须】回一条 ToolMessage，
+                #    否则这条 tool_call 悬空 → 下一次 API 调用 400。
+                text = f"读取父块失败：{type(exc).__name__}: {exc}"
             expanded.append(parent_id)
             messages.append(
                 ToolMessage(
@@ -320,7 +375,7 @@ def answer(
 
         # ⚠️ 最后一轮还在调工具 → 说明模型没写报告。补一条 ToolMessage
         #    让 tool_call 不悬空，然后强制它收工。
-        pending = getattr(ai_msg, "tool_calls", None) or []
+        pending = effective_tool_calls(ai_msg)
         if pending:
             answered = {m.tool_call_id for m in messages if isinstance(m, ToolMessage)}
             for call in pending:
@@ -352,6 +407,26 @@ def answer(
 # ═══════════════════════════════════════════════════════════
 # 内部工具函数
 # ═══════════════════════════════════════════════════════════
+def _qa_last(hits: list[dict]) -> list[dict]:
+    """把 QA 文档（历史问答记录）挪到【最后】。
+
+    ⚠️ 为什么要有这一步（不能只靠 prompt 里的规则）：
+       S 号是按 hits 顺序编的 —— 排在前面的先被模型看到。
+       QA 文档是二手的（LLM 对一手材料的总结），所以一手材料要排在前面。
+       prompt 里那条"优先引用原始文档"是【语义层】的引导；
+       这里是把【结构层】也钉死 —— 两道保险。
+
+    ⚠️ QA 不会被丢掉，只是排后面 ——
+       问"我们上次聊过什么"的时候，它就是唯一有答案的地方。
+    """
+    qa_ids = set(qa_doc_ids_of(hits))
+    if not qa_ids:
+        return hits
+    normal = [h for h in hits if h.get("doc_id", "") not in qa_ids]
+    qa = [h for h in hits if h.get("doc_id", "") in qa_ids]
+    return normal + qa
+
+
 def _format_context(state: DocState) -> str:
     """把父块材料整理成给模型看的文本（带 S 号）。
 
@@ -373,6 +448,12 @@ def _format_context(state: DocState) -> str:
         path = src.get("section_path", "")
         if path:
             header += f" > {path}"
+        # ⚠️ QA 文档要标出来 ——
+        #    它是"用户保存过的问答摘要"，是二手的（LLM 的总结）。
+        #    模型得能一眼看出哪个来源是原始材料、哪个是历史摘要，
+        #    才能按 prompt 里的规则"优先引用原始文档"。
+        if src.get("is_qa"):
+            header += "  [历史问答记录]"
         # parent_id 要给模型 —— 它调 read_parent 时要用
         if hit.get("parent_id"):
             header += f"  [parent_id={hit['parent_id']}]"

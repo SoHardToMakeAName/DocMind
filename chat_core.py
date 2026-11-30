@@ -1,12 +1,12 @@
 """对话核心 —— 【纯 Python generator】，不依赖 Gradio 也不依赖 CLI。
 
-为什么要有这一层（DEVELOPMENT_PLAN §7.4）：
+为什么要有这一层：
     对话逻辑写一次，两个薄适配器：
         chat_core.stream(query, thread_id)
             ├─→ cli.py       打印（调试用：快、无浏览器 round-trip、traceback 直接看）
             └─→ gui.py       yield（演示用）
 
-    早期是 CLI 和 GUI 各写一套 → 行为会慢慢分叉（"GUI 里能问，CLI 里不行"）。
+    CLI 和 GUI 各写一套的话，行为会慢慢分叉（"GUI 里能问，CLI 里不行"）。
     合成一层就只有一个真相。
 
 事件（yield 出去的 dict）：

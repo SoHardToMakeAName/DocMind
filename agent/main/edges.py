@@ -5,7 +5,7 @@
     · LLM 决定搜不搜 → 体现在 orchestrator 产出的 state["action"]
     · 程序决定去哪个节点 → 体现在这里的路由函数
 
-参考：agentic-rag-for-dummies-main/project/rag_agent/edges.py
+参考：agentic-rag-for-dummies 的条件边写法
 """
 from __future__ import annotations
 

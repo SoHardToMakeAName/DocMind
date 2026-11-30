@@ -1,6 +1,6 @@
 """检索层 —— 检索后端 + 入库管线。
 
-Day 2 起在这里长出：
+这里长出的能力：
   chunker.py     父子块切分 + 表格原子化
   vector_db.py   Qdrant（hybrid：dense + BM25 sparse）
   rerank.py      bge-reranker-v2-m3 精排
