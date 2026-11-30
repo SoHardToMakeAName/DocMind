@@ -3,7 +3,7 @@
 > 基于 LangGraph 的个人文档助手：本地文档检索 + 联网搜索 + **可核对的引用** + 使用中自进化。
 > 面向 Agent 算法工程师岗位的简历项目。
 
-![DocMind 界面](docs/screenshot.png)
+![DocMind 界面](screenshot.png)
 
 把私人笔记、论文、书评丢进去，它就能回答"我之前在《兹山鱼谱》那篇里怎么说的"，
 并且**把出处指给你看** —— 答不了就直说答不了，不硬编。
@@ -121,7 +121,6 @@ cp .env.example .env
 ## 评测
 
 82 条用例 / 50 篇语料 / 5 个类别（可答、多跳、不可答、QA 记忆、边界）。
-完整明细见 [`docs/EVAL_REPORT.md`](docs/EVAL_REPORT.md)。
 
 | 指标 | 值 | 含义 |
 |---|---|---|
@@ -197,7 +196,8 @@ docmind/
 ├── chat_core.py           # 对话核心（CLI / GUI 共用）
 ├── cli.py / gui.py        # 两个入口
 ├── config.py              # 全部阈值和路径
-├── docs/                  # 设计文档 + 评测报告
+├── samples/               # 示例文档（可直接上传试手）
+├── screenshot.png         # 界面截图
 └── requirements.lock.txt  # 锁定的依赖
 ```
 
@@ -215,15 +215,6 @@ docmind/
 - **上下文压缩是摘要式的**：长对话里早先的细节会丢。
 - **单用户本地应用**：没有多用户、没有权限、没有并发写入保护。
 
-## 设计文档
-
-| 文档 | 内容 |
-|---|---|
-| [`docs/DAY2_SPEC.md`](docs/DAY2_SPEC.md) | 文档入库与检索层：解析、切分、混合检索、重排、断层 |
-| [`docs/DAY3_SPEC.md`](docs/DAY3_SPEC.md) | 子 agent 拆分、文档关系图 + PPR、上下文压缩、删除文档 |
-| [`docs/DAY4_QA.md`](docs/DAY4_QA.md) | QA 文档（记忆机制）、图形界面 |
-| [`docs/EVAL_REPORT.md`](docs/EVAL_REPORT.md) | 82 条用例的完整评测结果与失败分析 |
-
 ## License
 
-MIT
+Apache License 2.0（见 [`LICENSE`](LICENSE) 和 [`NOTICE`](NOTICE)）。

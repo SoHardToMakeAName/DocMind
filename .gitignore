@@ -13,6 +13,7 @@ data/
 models/
 vendor/
 scripts/
+docs/
 *.sqlite
 *.sqlite3
 
