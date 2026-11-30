@@ -282,8 +282,28 @@ def _sources_block(items: list[dict], answer: str = "") -> str:
 # ═══════════════════════════════════════════════════════════
 # 📎 上传文件
 # ═══════════════════════════════════════════════════════════
-def do_upload(file_obj):
+def parse_tags(text: str) -> list[str]:
+    """把"电影, 影评；存在主义"这种输入拆成 tag 列表。
+
+    ⚠️ 分隔符认全角和半角（主人手打的时候两种都会用）。
+    """
+    if not text:
+        return []
+    raw = text.replace("，", ",").replace("、", ",").replace("；", ",").replace(";", ",")
+    out = []
+    for t in raw.split(","):
+        t = t.strip().strip("`").strip()
+        if t and t not in out:
+            out.append(t)
+    return out
+
+
+def do_upload(file_obj, tags_text: str = ""):
     """选了文件就入库（走普通文档的流水线 + 增量建边）。
+
+    ⚠️ tag 是【语义建边的唯一入口】——
+       不打 tag 的文档在图上就是个孤岛（检索不到邻居，图搜索对它无效）。
+       所以上传时可以顺手打 tag：入库后会用这些 tag 重新建它的边。
 
     ⚠️ 返回 gr.update(visible=...) —— 空的时候整块隐藏，
        不然页面上会留一个空盒子（还有个小蓝点）。
@@ -307,10 +327,11 @@ def do_upload(file_obj):
         from retrieval.ingest import ingest_file
         from retrieval.registry import DocRegistry
 
+        registry = DocRegistry()
         result = ingest_file(
             dest,
             documents_dir=config.DOCUMENTS_DIR,
-            registry=DocRegistry(),
+            registry=registry,
             chunker=DocumentChunker(),
             store=get_store(),
         )
@@ -320,11 +341,37 @@ def do_upload(file_obj):
     if result.error:
         return gr.update(value=f"❌ {result.error}", visible=True)
 
+    # ── 打 tag + 按新 tag 重新建边 ──
+    tags = parse_tags(tags_text)
+    tag_note = ""
+    if tags:
+        try:
+            from retrieval.doc_graph import build_edges_for_doc, get_graph
+
+            registry.update_tags(result.doc_id, tags)
+            # ⚠️ 清掉它原来的语义边再重建 ——
+            #    入库时是按【文件自带的 tag】建的，现在 tag 变了。
+            get_graph().remove_doc_kind(result.doc_id, "sem")
+            s = build_edges_for_doc(
+                registry,
+                get_graph(),
+                result.doc_id,
+                semantic=True,
+                store=get_store(),
+            )
+            tag_note = (
+                f"\n- tag：{'、'.join(tags)}"
+                f"（按这些 tag 建了 {s.get('sem', 0)} 条语义边）"
+            )
+        except Exception as exc:  # noqa: BLE001
+            tag_note = f"\n- ⚠️ tag 打上了，但建边失败：{type(exc).__name__}: {exc}"
+
     return gr.update(
         value=(
             f"✅ 已入库 **{result.title}**（`{result.doc_id}`）\n\n"
             f"{result.n_sections} 节 → {result.n_parents} 父块 → "
             f"{result.n_children} 子块，已按它的 tag 建边。现在就能问了。"
+            f"{tag_note}"
         ),
         visible=True,
     )
@@ -469,6 +516,17 @@ def build_ui():
                 "💾 保存对话记录", variant="primary", scale=1, min_width=140
             )
 
+        # ⚠️ tag 是【语义建边的唯一入口】——
+        #    不打 tag 的文档在图上就是孤岛（图搜索对它完全无效）。
+        #    上传时顺手打几个 tag，入库后会按这些 tag 重新建它的边。
+        with gr.Row():
+            upload_tags = gr.Textbox(
+                label="🏷 上传时打的 tag（逗号分隔，可留空）",
+                placeholder="例：电影, 影评, 存在主义",
+                scale=4,
+            )
+            upload_btn = gr.Button("📎 入库", variant="primary", scale=1, min_width=90)
+
         status = gr.Markdown("", elem_id="docmind-status", visible=False)
 
         # ── 事件 ──
@@ -492,7 +550,8 @@ def build_ui():
             inputs=[history, selected],
             outputs=[chat, history, selected, msg],
         )
-        upload.change(do_upload, inputs=[upload], outputs=[status])
+        upload.change(do_upload, inputs=[upload, upload_tags], outputs=[status])
+        upload_btn.click(do_upload, inputs=[upload, upload_tags], outputs=[status])
         save_btn.click(
             do_save_records,
             inputs=[history, thread_id, selected, title_tb, cited],

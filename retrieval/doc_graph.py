@@ -149,6 +149,22 @@ class DocGraph:
             self._conn.commit()
             return cur.rowcount
 
+    def remove_doc_kind(self, doc_id: str, kind: str) -> int:
+        """删掉一篇文档的某一种边（改了 tag 后重建语义边时用）。
+
+        ⚠️ 为什么需要：入库时是按【文件自带的 tag】建的语义边，
+           主人在界面上改了 tag 之后，那些旧边就是错的 ——
+           得先清掉这一篇的，再用新 tag 重建。
+           （只删这一篇的，不动别人的边。）
+        """
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM edges WHERE (src = ? OR dst = ?) AND kind = ?",
+                (doc_id, doc_id, kind),
+            )
+            self._conn.commit()
+            return cur.rowcount
+
     # ── 读 ─────────────────────────────────────────────────
     def edges(self, kind: str | None = None) -> list[tuple[str, str, str]]:
         """全部边 [(src, dst, kind)]。"""

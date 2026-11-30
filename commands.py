@@ -15,11 +15,13 @@
 """
 from __future__ import annotations
 
+import json
 from typing import Any
 
 HELP = """可用命令：
   /listdoc            列出所有已入库的文档
   /deldoc <doc_id>    删除一篇文档（会二次确认）
+  /tag <doc_id> <标签> 给文档打标签（tag 是语义建边的入口）
   /rebuild            全量重建文档关系图
   /state              打印当前状态摘要
   /new                开一个新会话"""
@@ -142,6 +144,61 @@ def cmd_rebuild() -> str:
     )
 
 
+def cmd_tag(arg: str) -> str:
+    """给一篇文档打 tag：/tag <doc_id 或标题> <tag1,tag2>
+
+    ⚠️ tag 是【语义建边的唯一入口】——
+       不打 tag 的文档在图上就是孤岛（图搜索对它完全无效）。
+       打完之后会按新 tag 重建它的语义边。
+    """
+    parts = (arg or "").split(maxsplit=1)
+    if len(parts) < 2:
+        return "用法：/tag <doc_id 或标题> <tag1,tag2>"
+
+    target, tag_text = parts[0], parts[1]
+    raw = tag_text.replace("，", ",").replace("、", ",").replace("；", ",")
+    tags = [t.strip().strip("`") for t in raw.split(",") if t.strip()]
+    if not tags:
+        return "没解析出 tag（例：/tag d_xxx 电影,影评）"
+
+    doc_id, title, candidates = _resolve_doc(target)
+    if candidates:
+        return "\n".join(candidates)
+    if not doc_id:
+        return f"找不到「{target}」。用 /listdoc 看现有文档。"
+
+    from retrieval.doc_graph import build_edges_for_doc, get_graph
+    from retrieval.registry import DocRegistry
+
+    registry = DocRegistry()
+    old = registry.get(doc_id) or {}
+    old_tags = json.loads(old.get("tags_json") or "[]")
+    merged = list(old_tags)
+    for t in tags:
+        if t not in merged:
+            merged.append(t)
+
+    registry.update_tags(doc_id, merged)
+
+    # 改过 tag → 旧的语义边作废，清掉重建
+    graph_obj = get_graph()
+    graph_obj.remove_doc_kind(doc_id, "sem")
+    s = build_edges_for_doc(
+        registry, graph_obj, doc_id, semantic=True, store=_get_store()
+    )
+
+    return (
+        f"「{title}」({doc_id}) 的 tag：{', '.join(merged)}\n"
+        f"（按这些 tag 重建了 {s.get('sem', 0)} 条语义边）"
+    )
+
+
+def _get_store():
+    from retrieval.backend import get_store
+
+    return get_store()
+
+
 def cmd_state(graph: Any, cfg: dict) -> str:
     """当前状态摘要。"""
     state = graph.get_state(cfg)
@@ -177,6 +234,8 @@ def run(text: str, graph: Any = None, cfg: dict | None = None) -> str | None:
         return cmd_deldoc(arg)
     if cmd == "/rebuild":
         return cmd_rebuild()
+    if cmd == "/tag":
+        return cmd_tag(arg)
     if cmd == "/state":
         if graph is None or cfg is None:
             return "/state 需要图状态（GUI 里先问一句问题）"

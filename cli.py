@@ -30,6 +30,7 @@ BANNER = """\
 DocMind CLI —— 输入问题开始对话
   /listdoc  列出所有已入库的文档
   /deldoc   删除一篇文档（/deldoc <doc_id 或标题>）
+  /tag      给文档打标签（/tag <doc_id> 电影,影评）
   /rebuild  全量重建文档关系图（增量之外的"刷新陈旧边"）
   /state    打印当前状态摘要
   /new      换一个会话 id（清空上下文）
