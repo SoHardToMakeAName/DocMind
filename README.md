@@ -4,8 +4,6 @@
   <p align="center">
     <img src="https://img.shields.io/badge/Python-3.12-blue.svg" alt="Python">
     <img src="https://img.shields.io/badge/LangGraph-1.2.24-green.svg" alt="LangGraph">
-    <img src="https://img.shields.io/badge/Gradio-6.32.0-orange.svg" alt="Gradio">
-    <img src="https://img.shields.io/badge/本地模型-Qwen3--Embedding--0.6B-purple.svg" alt="embedding">
     <img src="https://img.shields.io/badge/许可证-Apache%202.0-brightgreen.svg" alt="License">
   </p>
 </p>
@@ -14,26 +12,18 @@
 
 ## 🎯 这是什么
 
-**把你的私人文档，变成一个能问、能答、能核对的专属知识库。**
+**DocMind 根据你自己的个人文档回答问题，做一个只服务你的知识库。**
 
-读你上传的笔记、论文、书评，回答"我之前在《兹山鱼谱》那篇里怎么说的"，并且**把出处指给你看** ——
-答不了就直说答不了，不硬编。文档、向量、对话历史、轨迹全在本地，不外传。
+你上传的笔记、论文、书评就是它唯一的私有语料。它按这些文档组织答案，每条结论都指得回原文 ——
+"我的资料里怎么说"这类问题，通用模型答不了、答不准，它才是对的。答不了的时候它会说答不了。
+
+原文、向量、对话历史、轨迹都留在你自己磁盘的 `data/` 下，不外传；只有你的问题和检索到的片段
+会发给模型 API —— 这是问答本身必须的。
+
 
 <p align="center">
   <img src="screenshot.png" alt="DocMind 界面" width="820">
-</p>
-
-## 🌟 项目亮点
-
-| 亮点 | 怎么做的 | 代码在哪 |
-|---|---|---|
-| **本地 + 联网双通道** | orchestrator 决定搜本地还是搜网页，两边材料统一编号（`S1`、`S2`…） | `agent/main/` `agent/web/` |
-| **可核对的引用** | 编号由程序统一分配、跨轮连续，模型只能引用编号 | `retrieval/backend.py` |
-| **混合检索 + 断层精排** | 稠密 + 稀疏 RRF 融合 → 交叉编码器打分 → 分数断层处切开 | `retrieval/vector_db.py` `retrieval/rerank.py` |
-| **父子块分离** | 子块（约 500 字）给精排，父块（约 2000 字）给模型 | `retrieval/chunker.py` |
-| **文档图 + 图搜索** | 文档间建语义边和问答边，检索时用 PageRank 扩散 | `retrieval/doc_graph.py` |
-| **问答即记忆** | 问答总结成文档，走普通文档的入库流水线 | `retrieval/qa_docs.py` |
-| **在线留痕** | 每轮的决策、检索式、耗时、引用都落库 | `evolution/signals.py` |
+</p>|
 
 ## 🏗️ 架构一览
 
@@ -78,13 +68,15 @@
      → 交叉编码器精排 → 分数断层切分 → 子块回溯父块 → 编号交给模型 → 答案引用编号
 ```
 
-稠密负责"意思像"，稀疏负责"字面就是它"（专有名词、缩写），两者互补。
-
 ### 图搜索
 
+```
+命中节点 → Personalized PageRank 在文档图上扩散 → 邻居进候选 → 一起精排
+```
+
 节点是文档，边是关系：tag 语义边（两个文档因同一 tag 相似，每条边都是一次真实检索 + 精排）和
-问答边（问答文档连到它当时检索到的原始文档）。检索时用个性化 PageRank 从命中节点往外扩散，
-把跨文档的问题也接住。
+问答边（问答文档连到它当时检索到的原始文档）。扩散是为了补上直接召回拿不到的跨文档关联。
+
 
 ## 🚀 5 分钟跑起来
 
@@ -133,8 +125,6 @@ LLM_MODEL=deepseek-chat
 TAVILY_API_KEY=tvly-...        # 联网搜索，不填则只用本地文档
 ```
 
-> 旧变量名 `DEEPSEEK_*` 仍然认 —— 没设 `LLM_*` 时自动回退。
-
 ### 第四步：启动
 
 ```bash
@@ -144,11 +134,22 @@ TAVILY_API_KEY=tvly-...        # 联网搜索，不填则只用本地文档
 
 界面上传文档（📎 入库，切块、嵌入、建边，一篇几秒，`samples/` 里有 5 篇示例文档），
 提问后答案下方列出引用，点开就是原文。满意的问答存成文档（💾 保存对话记录），它就进了下一次
-检索的语料。会话内命令：`/listdoc` `/deldoc` `/tag` `/rebuild` `/state` `/new`
+检索的语料。
 
-> 国内网络：PyPI 加 `--index-url https://pypi.tuna.tsinghua.edu.cn/simple`，HuggingFace 设
-> `HF_ENDPOINT=https://hf-mirror.com`，或改用 ModelScope 下载模型。
-> cmd.exe 里路径要写反斜杠（`.venv\Scripts\python.exe`）。
+## 💬 会话命令
+
+命令行和图形界面里都能直接打：
+
+| 命令 | 作用 | 用法 |
+|---|---|---|
+| `/listdoc` | 列出已入库的文档（doc_id、标题、字数、块数、tag） | `/listdoc` |
+| `/deldoc` | 删除一篇文档，会二次确认 | `/deldoc <doc_id 或标题>`，确认时再发一次 `/deldoc <doc_id> --force` |
+| `/tag` | 给文档打 tag，并按新 tag 重建语义边 —— tag 是语义建边的唯一入口，不打 tag 的文档在图上就是孤岛 | `/tag <doc_id 或标题> 电影,影评` |
+| `/rebuild` | 全量重建文档关系图（平时不用，上传文档时是增量建边） | `/rebuild` |
+| `/state` | 打印当前状态摘要（会话 id、消息条数、检索次数、引用来源） | `/state` |
+| `/new` | 换一个新会话，清空上下文 | `/new` |
+| `/help` | 列出所有命令 | `/help` |
+
 
 ## 📁 项目文件速查
 
@@ -191,19 +192,6 @@ docmind/
 | 搜索 | **Tavily** | 联网检索 |
 | 界面 | **Gradio 6.32** | 对话逻辑与 CLI 共用同一份 |
 | 存储 | SQLite / 本地文件 | 对话历史、信号轨迹、文档注册表全部本地 |
-
-## ❓ FAQ
-
-**Q：我的文档会被上传吗？**
-不会。原文、向量、对话历史、轨迹都在你自己磁盘的 `data/` 下，只有问题和检索到的片段会发给模型
-API —— 这是问答本身必须的。
-
-**Q：为什么不用现成的 RAG 框架？**
-因为"可核对的引用"和"图搜索"要一起控制：引用编号必须由程序统一分配（跨轮连续），图搜索必须接在
-精排之后。现成框架给不了这两个接口，而它们正是个人知识库区别于"文档搜索框"的地方。
-
-**Q：没有 GPU 能跑吗？**
-目前不行。精排器会自动降级到 CPU，但嵌入模型固定走 CUDA，必须有一张 N 卡。
 
 ## 🗺️ TODO
 
