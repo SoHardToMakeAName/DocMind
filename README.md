@@ -37,8 +37,7 @@ DocMind 是一个基于 LangGraph 的个人文档助理：它读你上传的笔�
 | **父子块分离** | 子块（约 500 字）给精排，父块（约 2000 字）给模型 —— 精排不被长文本拖累，上下文又不丢 | `retrieval/chunker.py` |
 | **文档图 + 图搜索** | 文档间建语义边（tag）和问答边，检索时用个性化 PageRank 在图上扩散，补直接召回拿不到的跨文档关联 | `retrieval/doc_graph.py` |
 | **问答即记忆** | 一轮问答总结成自包含的 markdown，走普通文档的入库流水线 —— 能被检索、被引用、能被删 | `retrieval/qa_docs.py` |
-| **在线留痕** | 每轮的决策、检索式、耗时、引用都落库（事后没法从状态反推，必须在线记） | `evolution/signals.py` |
-| **消息链守卫** | 带 `tool_calls` 的消息必须有对应应答，缺一条就被 API 拒收 —— 发给模型前统一兜底 | `agent/message_guard.py` |
+
 
 ## 🏗️ 架构一览
 
@@ -103,7 +102,7 @@ DocMind 是一个基于 LangGraph 的个人文档助理：它读你上传的笔�
 |---|---|
 | Python | 3.12 |
 | GPU | NVIDIA 显卡（CUDA），6GB 显存起步，推荐 8GB |
-| API key | DeepSeek（必需）、Tavily（联网搜索，不填就只用本地文档） |
+| API key | 任意 **OpenAI 兼容**的 LLM 服务（DeepSeek / Kimi / 通义 / 本地 vLLM / Ollama…）、Tavily（联网搜索，不填就只用本地文档） |
 | 磁盘 | 模型约 3GB |
 
 ### 第一步：克隆 + 装依赖
@@ -139,9 +138,15 @@ cp .env.example .env
 ```
 
 ```bash
-DEEPSEEK_API_KEY=sk-...        # 必需
+# 任何 OpenAI 兼容的服务：DeepSeek / Kimi / 通义 / 本地 vLLM / Ollama……
+LLM_BASE_URL=https://api.deepseek.com/v1
+LLM_API_KEY=sk-...
+LLM_MODEL=deepseek-chat
+
 TAVILY_API_KEY=tvly-...        # 联网搜索，不填则只用本地文档
 ```
+
+> 旧变量名 `DEEPSEEK_*` 仍然认 —— 没设 `LLM_*` 时自动回退。
 
 ### 第四步：启动
 
@@ -192,7 +197,7 @@ docmind/
 | 层级 | 技术 | 说明 |
 |---|---|---|
 | Agent 框架 | **LangGraph 1.2** | 三个 agent 各自成图，父 agent 调度子 agent；SQLite checkpointer 持久化对话 |
-| LLM 接入 | LangChain + OpenAI 兼容协议 | DeepSeek，换模型只改 `base_url` |
+| LLM 接入 | LangChain + OpenAI 兼容协议 | 任何兼容服务，换服务只改环境变量 |
 | 嵌入模型 | **Qwen3-Embedding-0.6B**（本地，fp16） | 稠密通道 |
 | 稀疏检索 | **BM42**（fastembed） | 稀疏通道，中文按字面切 |
 | 精排 | **bge-reranker-v2-m3**（本地，fp16） | 交叉编码器 |

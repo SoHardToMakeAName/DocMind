@@ -16,9 +16,9 @@
     "改成 XX" 这类细节会丢。保留最近 4~6 条原文能保住"当前话题"的精度。
 
 【token 估算】
-    不用 tiktoken 精算 —— DeepSeek 的 tokenizer 和 tiktoken 不一样，
+    不用 tiktoken 精算 —— 各家模型的 tokenizer 和 tiktoken 不一样，
     精算出来的数也是错的。用字符数估算就够（阈值本来就有 buffer）。
-    中文按 1 字 ≈ 1 token 估（DeepSeek 中文大约 1~1.5 字一个 token），
+    中文按 1 字 ≈ 1 token 估（中文模型大约 1~1.5 字一个 token），
     英文按 4 字符 ≈ 1 token。
 """
 from __future__ import annotations
@@ -62,7 +62,7 @@ def estimate_tokens(messages: list[BaseMessage]) -> int:
     """估算一组消息的 token 数。
 
     中文 1 字 ≈ 1 token，其他字符 4 个 ≈ 1 token。
-    （DeepSeek 的真实比例大致如此；tiktoken 对中文不准，反而误导）
+    （中文模型的大致比例如此；tiktoken 对中文不准，反而误导）
     """
     total = 0
     for msg in messages:

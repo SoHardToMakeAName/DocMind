@@ -3,7 +3,7 @@
 参考：agentic-rag-for-dummies 的提示词组织方式
 （那个项目用 6 个 prompt 常量 + YAML 化配置，本项目先从常量起步）
 
-⚠️ DeepSeek 的 json_object 模式要求 prompt 里出现 "json" 字样，
+⚠️ OpenAI 兼容的 json_object 模式要求 prompt 里出现 "json" 字样，
    所以 ORCHESTRATOR_PROMPT 里特意写了 "JSON"。
 """
 

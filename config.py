@@ -12,13 +12,15 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # ── 模型 ──────────────────────────────────────────────────
-MAIN_MODEL_NAME = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+MAIN_MODEL_NAME = os.getenv("LLM_MODEL") or os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
 MAIN_MODEL_PROVIDER = "openai"
-"""DeepSeek 走的是 OpenAI 兼容协议，所以 provider 是 "openai" + 自定义 base_url。
-（写成 "deepseek" 需要装 langchain-deepseek 包，本项目没装）"""
+"""所有 OpenAI 兼容的服务都用 "openai" provider + 自定义 base_url。
+（写成具体厂商名需要装对应的 langchain 包，本项目不装）"""
 
-MAIN_MODEL_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
-MAIN_MODEL_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
+MAIN_MODEL_BASE_URL = os.getenv("LLM_BASE_URL") or os.getenv(
+    "DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1"
+)
+MAIN_MODEL_API_KEY = os.getenv("LLM_API_KEY") or os.getenv("DEEPSEEK_API_KEY", "")
 
 # ── 联网搜索 ──────────────────────────────────────────────
 TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "")

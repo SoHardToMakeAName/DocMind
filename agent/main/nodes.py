@@ -140,8 +140,9 @@ def orchestrator(state: DocMindState, llm: Any) -> dict:
 
     # ⚠️ method 必须显式指定，原因有三：
     #  1. 默认的 "json_schema" 走 response_format={"type":"json_schema"}，
-    #     DeepSeek 不支持 → 400 "This response_format type is unavailable now"
-    #  2. "json_mode" 虽然 DeepSeek 支持，但它【不会把 schema 注入 prompt】——
+    #     部分 OpenAI 兼容服务（如 DeepSeek）不支持 → 400
+    #     "This response_format type is unavailable now"
+    #  2. "json_mode" 虽然这些服务都支持，但它【不会把 schema 注入 prompt】——
     #     模型看不到字段名，只能靠 prompt 文字去猜，格式错了就
     #     OutputParserException
     #  3. "function_calling" 把 schema 变成一个工具定义传给模型，
