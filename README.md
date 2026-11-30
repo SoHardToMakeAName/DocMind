@@ -8,6 +8,8 @@
   </p>
 </p>
 
+[English](README.en.md) | [中文](README.md)
+
 ---
 
 ## 🎯 这是什么
@@ -33,7 +35,7 @@
 ### 第一步：装依赖
 
 ```bash
-git clone <repo-url> && cd docmind
+git clone https://github.com/SoHardToMakeAName/DocMind.git && cd DocMind
 
 uv venv --python 3.12 .venv
 # CUDA 版 torch（PyPI 上的 Windows 版是 CPU-only，要单独装）
@@ -86,7 +88,7 @@ TAVILY_API_KEY=tvly-...        # 联网搜索，不填则只用本地文档
 |---|---|---|
 | `/listdoc` | 列出已入库的文档（doc_id、标题、字数、块数、tag） | `/listdoc` |
 | `/deldoc` | 删除一篇文档，会二次确认 | `/deldoc <doc_id 或标题>`，确认时再发一次 `/deldoc <doc_id> --force` |
-| `/tag` | 给文档打 tag，并按新 tag 重建语义边 —— tag 是语义建边的唯一入口，不打 tag 的文档在图上就是孤岛 | `/tag <doc_id 或标题> tag_1 tag_2` |
+| `/tag` | 给文档打 tag，并按新 tag 重建语义边 —— tag 是语义建边的唯一入口，不打 tag 的文档在图上就是孤岛 | `/tag <doc_id 或标题> tag_1,tag_2` |
 | `/rebuild` | 全量重建文档关系图（平时不用，上传文档时是增量建边） | `/rebuild` |
 | `/state` | 打印当前状态摘要（会话 id、消息条数、检索次数、引用来源） | `/state` |
 | `/new` | 换一个新会话，清空上下文 | `/new` |
