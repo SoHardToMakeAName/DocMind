@@ -175,15 +175,21 @@ def _cited_doc_ids(items: list[dict], answer: str) -> list[str]:
     return out
 
 
-def toggle_select(sel, history, selected):
+def toggle_select(sel: gr.SelectData, history, selected):
     """点消息旁边的 ⭐ → 选中/取消选中这条记录。
+
+    ⚠️ 【sel 必须标 gr.SelectData】——
+       Gradio 只有在参数【带类型标注】时才把事件数据注入进来
+       （gradio/helpers.py: `issubclass(type_hint, EventData)`），
+       没标注的话 sel 拿到的是"输入列表"（聊天记录），
+       点一下就报 'list' object has no attribute 'value'。
 
     ⚠️ 点击选项会把选项文字填进输入框（Gradio 的"建议回复"行为），
        所以这里顺手把输入框清空。
     """
     try:
         idx = int(sel.value)
-    except (TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError):
         idx = -1
 
     selected = list(selected or [])
@@ -477,9 +483,13 @@ def build_ui():
             outputs=[chat, msg, history, thread_id, selected, cited],
         )
         # ⭐ 点消息旁边的选项 → 选中/取消选中这条记录
+        #    ⚠️ inputs 里【不要放 chat】——
+        #    Gradio 传的是"组件的值"，多放一个就多传一个参数，
+        #    而事件数据是插在最前面的（SelectData 在第 0 位）。
+        #    这里只需要 history（原始消息）+ selected。
         chat.option_select(
             toggle_select,
-            inputs=[chat, history, selected],
+            inputs=[history, selected],
             outputs=[chat, history, selected, msg],
         )
         upload.change(do_upload, inputs=[upload], outputs=[status])
