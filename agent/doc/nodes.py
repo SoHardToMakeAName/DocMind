@@ -14,6 +14,7 @@ from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 
+import config
 from agent.doc.prompts import ANSWER_PROMPT, ROUTER_PROMPT
 from agent.doc.state import DocState
 from agent.doc.tools import DOC_TOOLS, read_parent as read_parent_tool
@@ -105,6 +106,8 @@ def rag_search(state: DocState) -> dict:
                 "section_path": hit.get("section_path", ""),
                 "page_no": hit.get("page_no"),
                 "snippet": hit.get("snippet", ""),
+                # ⚠️ 材料原文（父块全文）—— 只有评测要核对"模型当时看到哪段"时才存
+                **({"text": hit.get("text", "")} if config.RECORD_SOURCE_TEXT else {}),
                 "score": hit.get("score"),
                 # ⚠️ 这条是不是【历史问答记录】——
                 #    模型靠它判断"优先引用原始文档"（见 ANSWER_PROMPT）。
@@ -239,6 +242,8 @@ def graph_search(
                 "section_path": hit.get("section_path", ""),
                 "page_no": hit.get("page_no"),
                 "snippet": hit.get("snippet", ""),
+                # ⚠️ 材料原文（父块全文）—— 只有评测要核对"模型当时看到哪段"时才存
+                **({"text": hit.get("text", "")} if config.RECORD_SOURCE_TEXT else {}),
                 "score": hit.get("score"),
                 # ⚠️ 同 rag_search —— 历史问答记录要标出来
                 "is_qa": hit.get("doc_id", "") in graph_qa_ids,

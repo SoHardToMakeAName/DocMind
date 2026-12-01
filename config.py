@@ -103,6 +103,21 @@ SEM_DOC_SCORE_THRESHOLD = 0.4
    的 DOC_SCORE_RATIO（那里有完整的依据）。
 """
 
+RECORD_SOURCE_TEXT = os.getenv("RECORD_SOURCE_TEXT", "0") not in ("0", "false", "False")
+"""要不要把【材料原文】（父块全文）一起存进 sources。
+
+⚠️ 默认关：材料原文已经在 messages 里给模型看过了，再存一份会让
+   对话历史（checkpointer）体积翻倍。
+   只有评测/分析需要"模型当时看到的那段原文"时才打开。
+
+   为什么需要它：引用要能被核对，就得知道这条引用指向的到底是哪段话。
+   现在 sources 里只有 snippet（命中的子块，200 字），
+   而模型读的是 hit["text"]（父块全文，约 2000 字）——
+   两套材料必须分开存，否则没法分别回答
+   "答案有没有脱离材料"和"用户点开引用能不能核对"。
+"""
+
+
 PPR_ALPHA = 0.85
 """PPR 的重启概率。0.85 = PageRank 常用值，保守 —— anchor 质量高，值得信任。"""
 

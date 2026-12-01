@@ -115,6 +115,14 @@ def _renumber_citations(answer: str) -> tuple[str, dict[str, str]]:
         return f"[[{mapping.get(old, old)}]]"
 
     out = re.sub(r"\[\[(S\d+)\]\]", _repl, answer)
+    # ⚠️ 有些模型会把编号写成 [[1]]（漏了 S）——
+    #    那种指的是"用到的资料"清单里的第几个，按序号映射回去，
+    #    否则这个引用在界面上是坏的（用户点不开，也统计不到）。
+    out = re.sub(
+        r"\[\[(\d+)\]\]",
+        lambda m: f"[[{mapping.get('S' + m.group(1), 'S' + m.group(1))}]]",
+        out,
+    )
     # 清单里的编号也一起改
     # ⚠️ 行尾用 [ \t]* 而不是 \s* —— \s 会吃掉换行，把空行也吞了
     out = re.sub(
@@ -141,6 +149,8 @@ def _fmt_sources(sources: list[dict], mapping: dict[str, str] | None = None) -> 
                 "path": s.get("section_path", "") or s.get("url", ""),
                 "page": s.get("page_no"),
                 "snippet": (s.get("snippet", "") or "")[:200],
+                # 材料原文：只有评测开着 RECORD_SOURCE_TEXT 时才有
+                **({"text": s.get("text", "")} if s.get("text") else {}),
             }
         )
     return out
