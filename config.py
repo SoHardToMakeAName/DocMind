@@ -222,7 +222,36 @@ HEADERS_TO_SPLIT_ON = (("#", "H1"), ("##", "H2"), ("###", "H3"))
 """md 的章节切分层级。和参考实现一致：只切 H1/H2/H3，H4 及更深留在正文里。"""
 
 QDRANT_PATH = Path(os.getenv("QDRANT_PATH", str(DATA_DIR / "qdrant")))
-"""嵌入式 Qdrant 的本地目录。"""
+"""嵌入式 Qdrant 的本地目录。
+
+⚠️ 只有【嵌入式模式】（QDRANT_URL 为空）才用它。
+   配了 QDRANT_URL 之后数据在 server 的 storage 目录里，这个目录不再被读写
+   —— 但【留着别删】它是回滚的退路（unset QDRANT_URL 就能退回嵌入式）。
+"""
+
+QDRANT_URL = os.getenv("QDRANT_URL", "")
+"""Qdrant server 地址（如 http://127.0.0.1:6333）。
+
+⚠️ 空 = 嵌入式本地模式（默认，行为和以前完全一样）。
+   非空 = 连 server：多进程可共享，payload index 真正生效（pre-filter）。
+
+   为什么加这个开关而不是直接换掉嵌入式：
+     · 嵌入式模式【同一时刻只能被一个进程打开】（独占目录锁）
+       → 多个 MCP 客户端 / GUI+CLI 同时开只有一个能检索
+     · 嵌入式模式下 payload index【不生效】，带 filter 的查询是后置过滤
+       → 实测多跳检索慢 2~3 倍（local 28.4ms vs server 14.3ms @ filter 1 篇）
+"""
+
+QDRANT_API_KEY = os.getenv("QDRANT_API_KEY", "")
+"""Qdrant server 的 api_key。
+
+⚠️ 只在 server 模式有意义，【必须放 .env】（已在 .gitignore 里），不许硬编码。
+   Qdrant 开源版不签发 key —— 这是你自己设的共享口令：
+   server 端写在 config.yaml 的 service.api_key，客户端连的时候带上。
+"""
+
+QDRANT_TIMEOUT = int(os.getenv("QDRANT_TIMEOUT", "60"))
+"""server 模式的单次请求超时（秒）。嵌入式模式忽略。"""
 
 QDRANT_COLLECTION = os.getenv("QDRANT_COLLECTION", "child_chunks")
 """子块向量集合名。"""

@@ -445,11 +445,13 @@ def delete_document(doc_id: str) -> dict:
 
     # 2. 向量
     #    ⚠️ 必须用【已有的单例】，不能新建 VectorStore ——
-    #       嵌入式 Qdrant 的存储目录被一个 client 占着，
+    #       【嵌入式模式】下存储目录被一个 client 占着，
     #       第二个 client 打开会报 "already accessed by another instance"。
+    #       【server 模式】（配了 QDRANT_URL）下没有这个限制，
+    #       但仍然走单例 —— 免得每次都重建 client 连接。
     #
     #    ⚠️【失败就【不要删注册表】】——
-    #       嵌入式 Qdrant 同一时刻只能被一个进程打开，
+    #       嵌入式模式下同一时刻只能被一个进程打开，
     #       所以在【另一个 GUI/CLI 正开着】的时候删文档，向量这一步会失败。
     #       如果这时还把注册表删了，就留下一地【幽灵向量】：
     #       向量还在索引里、注册表里已经没这篇文档了 →
@@ -467,8 +469,12 @@ def delete_document(doc_id: str) -> dict:
             "error": (
                 f"{error}\n"
                 "注册表【没有删】—— 因为向量没删干净，删了就留下幽灵向量。\n"
-                "请关掉其它正在运行的 DocMind 进程（GUI/CLI）再删一次。"
-                "还是不行的话，备份后删掉 data/qdrant 和 data/registry.sqlite，"
+                + (
+                    "请检查 Qdrant server 是否还在运行（QDRANT_URL 已配）。"
+                    if config.QDRANT_URL
+                    else "请关掉其它正在运行的 DocMind 进程（GUI/CLI）再删一次。"
+                )
+                + "还是不行的话，备份后删掉向量库和 data/registry.sqlite，"
                 "再重新导入文档（会丢掉已有的全部索引）。"
             ),
         }

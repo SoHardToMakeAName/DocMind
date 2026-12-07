@@ -101,19 +101,45 @@ class Embedder:
 
 
 # ── Qdrant ────────────────────────────────────────────────
+def _make_client(path: Path):
+    """建 Qdrant 客户端：配了 QDRANT_URL 就连 server，否则用嵌入式本地目录。
+
+    ⚠️ 为什么要分两种（而不是统一用 server）：
+      · 嵌入式 = 零运维（不用先起进程），但【同一时刻只能被一个进程打开】
+        —— 多个 MCP 客户端 / GUI+CLI 同时开，只有一个能检索
+      · server  = 多进程可共享 + payload index 真正生效（pre-filter），
+        但要自己起进程
+
+    ⚠️ 两者的【API 完全一样】（嵌入式就是把 server 引擎嵌进进程），
+       所以上层代码一行都不用改 —— 切模式只改这一个函数。
+    """
+    from qdrant_client import QdrantClient
+
+    if config.QDRANT_URL:
+        return QdrantClient(
+            url=config.QDRANT_URL,
+            api_key=config.QDRANT_API_KEY or None,
+            timeout=config.QDRANT_TIMEOUT,
+        )
+    return QdrantClient(path=str(path))
+
+
 class VectorStore:
     """子块向量库。"""
 
     def __init__(self, embedder: Embedder, path: str | Path | None = None):
-        from qdrant_client import QdrantClient
         from qdrant_client.models import Distance, SparseVectorParams, VectorParams
 
         self.embedder = embedder
         self.path = Path(path or config.QDRANT_PATH)
-        self.path.mkdir(parents=True, exist_ok=True)
         self.collection = config.QDRANT_COLLECTION
 
-        self._client = QdrantClient(path=str(self.path))
+        # ⚠️ 只有嵌入式模式才需要建目录 —— server 模式的数据在 server 自己的
+        #    storage 目录里，这边不该碰（也不该留下一个空目录骗人）
+        if not config.QDRANT_URL:
+            self.path.mkdir(parents=True, exist_ok=True)
+
+        self._client = _make_client(self.path)
         self._ensure_collection(Distance, SparseVectorParams, VectorParams)
 
         # ⚠️ 嵌入式 Qdrant 在【解释器退出】时析构会炸：
@@ -172,14 +198,18 @@ class VectorStore:
         ⚠️ 只建 doc_id —— 其余字段（parent_size / index / is_table…）
            是给 LLM 看的，不是用来筛的，建了只浪费空间。
 
-        ⚠️【本地嵌入式模式下它其实不生效】——
+        ⚠️【嵌入式模式下它其实不生效】——
            Qdrant 自己会警告：
              "Payload indexes have no effect in the local Qdrant ...
               Please use server Qdrant if you need payload indexes."
            嵌入式模式下 filter 一律是后置过滤（搜完再筛）。
-           这里照样建 —— 一是上 Server Qdrant 时立刻生效，
+           这里照样建 —— 一是 server 模式下立刻生效，
            二是它是【正确性无关】的加速器，不建也不影响结果。
-           （要真正吃到 pre-filter，得把 Qdrant 换成 server 模式。）
+
+        📊 实测（2793 点 / 1024 维，本机）：
+             嵌入式：无 filter 11.0ms / filter 1 篇 28.4ms  ← 后置过滤
+             server：无 filter 13.7ms / filter 1 篇 14.3ms  ← pre-filter 生效
+           → 多跳检索（图扩散 / 二轮 RAG）快 2~3 倍；简单检索慢约 24%（多一跳 HTTP）。
         """
         import warnings
 

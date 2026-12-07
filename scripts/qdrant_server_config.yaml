@@ -1,0 +1,26 @@
+# Qdrant server 配置（DocMind 的 server 模式用）
+#
+# ⚠️ 本文件【不含任何密钥】—— 可以安全提交。
+#    api_key 由启动脚本从 .env 读出来，通过环境变量
+#    QDRANT__SERVICE__API_KEY 传给 server（环境变量优先级最高，会盖掉本文件）。
+#
+#    为什么这么做：.env 是唯一真相，key 不复制到任何别的文件。
+#    （QDRANT_API_KEY 是【客户端】变量；QDRANT__SERVICE__API_KEY 是【服务端】配置，
+#      两个值必须一样 —— 启动脚本保证它们同源。）
+#
+# ⚠️ storage_path 是相对路径 —— 启动脚本会先 cd 到 data/qdrant_server/ 再起，
+#    所以实际落在 data/qdrant_server/storage/。
+
+storage:
+  storage_path: ./storage
+  on_disk_payload: true
+
+service:
+  # ⚠️ 必须绑本机 —— 默认 0.0.0.0 会把向量库暴露给校园网/合租网络
+  host: 127.0.0.1
+  http_port: 6333
+  grpc_port: 6334
+  enable_cors: true
+  # ⚠️ 这里【故意不写 api_key】—— 它由环境变量 QDRANT__SERVICE__API_KEY 提供
+
+telemetry_disabled: true
