@@ -2,7 +2,7 @@
 
 ⚠️ 【硬约束】本模块【一行检索逻辑都不重写】。
    全部走 DocMind 已经暴露的入口：
-     · chat_core.stream()                    → 完整 agent 流水线
+     · chat_core.stream()                    → 完整问答流水线
      · retrieval.backend.retrieve_local()    → 本地混合检索（召回+精排+父块回溯）
      · retrieval.backend.list_documents()    → 文档清单
      · retrieval.backend.search_web_tavily() → Tavily 联网
@@ -11,32 +11,21 @@
    为什么：评测（100 条用例 / 200 次试验）测的正是这些入口，
    在这里重写一遍 = 线上跑的和评测测的不是一套，等于白测。
 
-【工具描述就是给 LLM 看的说明书】
-每个 docstring 都写清楚「什么时候用它 / 什么时候用别的 / 参数什么意思 /
-返回长什么样」—— 这是 MCP 最常见的失败原因（工具描述含糊 → Claude 用错工具）。
+⚠️ 【docstring 是给模型看的，不是注释】
+   SDK 会把 docstring 抽成 tools[].description 原样喂给宿主模型，
+   和 agent/ 里的 prompt / Field(description=...) 是同一类东西。
+   所以：docstring 和返回值里的说明用【英文】（项目约定），
+   注释用中文（给开发者看）。
+   参数含义必须写在 docstring 的 Args: 里 —— input_schema 里只有类型，
+   没有说明（title 是 SDK 从变量名自动生成的）。
 """
 
 from __future__ import annotations
 
-import threading
-
 from mcp_server import formatting, sessions
+from mcp_server.concurrency import AGENT_LOCK
 
-# ── 并发安全 ──────────────────────────────────────────────
-#
-# ⚠️ 为什么需要这把锁：
-#   MCP SDK 把【同步工具】丢到 worker 线程执行
-#   （mcp/server/mcpserver/utilities/func_metadata.py 用 anyio.to_thread.run_sync），
-#   好处是事件循环不阻塞，但代价是【多个客户端可以并发调同一个工具】。
-#
-#   而 chat_core.get_graph() 的模块级全局（_GRAPH / _SAVER）**没有锁**，
-#   并发首调可能重复建图（白花一次 LLM 客户端 + 两个子图的构造开销）。
-#
-#   顺带还解决了：两个 ask 同时要 reranker 推理 → GPU 争抢；
-#   以及 SqliteSaver 的 checkpoint 写入竞争。
-#
-#   代价：ask 变成串行。对个人工具来说完全够用。
-_ASK_LOCK = threading.Lock()
+# ⚠️ 并发安全见 mcp_server/concurrency.py —— 读写工具共用 AGENT_LOCK。
 
 _MAX_TOP_K = 20
 _MAX_WEB_TOP_K = 10
@@ -44,38 +33,44 @@ _MAX_WEB_TOP_K = 10
 
 # ── 工具 1：ask ───────────────────────────────────────────
 def ask(question: str, session_id: str | None = None) -> dict:
-    """问用户的私人文档库 —— 走 DocMind 的完整 agent 流水线。
+    """Ask the user's personal document library — runs DocMind's full agent pipeline.
 
-    这个工具背后是一个会自己决策的 agent：它判断该不该检索本地文档、
-    要不要联网、要不要先反问用户澄清，然后综合材料给出带引用的答案。
+    Behind this tool is an agent that decides for itself whether to search the
+    local documents, whether to search the web, and whether it must first ask the
+    user a clarifying question. It then synthesises the retrieved material into an
+    answer with citations.
 
-    返回的 status 有三种：
-      · "answered"            —— status 里还有 answer（答案正文，含 [[S1]] 形式的引用）
-                                 和 sources（来源清单：哪个 S 号对应哪篇文档）
-      · "need_clarification"  —— agent 需要你补充信息，question 里是它的问题
-                                 ⚠️ 必须把 question 原样转达给用户，然后拿到回答后
-                                 用【同一个 session_id】再调一次 ask
-      · "error"               —— message 里是错误原因
+    `status` has three possible values:
+      - "answered": `answer` holds the answer text (with [[S1]]-style citation
+        markers) and `sources` maps each marker to the document it came from.
+      - "need_clarification": the agent needs information only the user has.
+        `question` holds its question. Relay `question` to the user verbatim,
+        then call ask again with the user's reply and the SAME session_id.
+      - "error": `message` holds the reason.
 
-    ⚠️ 什么时候用 ask、什么时候用 search_documents：
-      · 需要【综合、推理、多跳、或者拿文档里的结论】→ 用 ask
-        （例：「我对极权主义的看法散落在好几篇笔记里，帮我理一理」）
-      · 只想【拿到原始片段自己看】→ 用 search_documents
-        （例：「原文里是怎么描述那个模型的？」）
-      · 两个都能用时，优先 ask —— 它已经内建了澄清、联网、引用编号。
+    Which tool to use:
+      - Use ask for anything that needs synthesis, reasoning, multi-hop lookup, or
+        a conclusion drawn from the documents.
+      - Use search_documents when you only want raw passages to read yourself.
+      - When in doubt, prefer ask — clarification, web search and citation
+        numbering are already handled inside it.
 
     Args:
-        question: 用中文问就行，别自己翻译成英文（检索的是中文语料）。
-        session_id: 会话 id。第一次调用【不要传】，返回值里会给你一个；
-            之后每次调用都要带上同一个值，多轮对话才能接上。
-            收到 need_clarification 时，用同一个 session_id 再调一次即可续上。
+        question: The question, in whatever language the user is writing in. Do
+            not translate it into another language — retrieval runs against the
+            documents as they were written.
+        session_id: Conversation id. Do NOT pass it on the first call; the result
+            returns one. Pass that same value on every later call so multi-turn
+            context is preserved. After a need_clarification result, reuse the
+            same session_id to continue.
 
     Returns:
-        dict: {status, session_id, answer?, sources?, question?, message?, log?, duration_s?}
+        dict: {status, session_id, answer?, sources?, question?, message?, log?,
+            duration_s?}
     """
     sid, thread_id = sessions.resolve(session_id)
 
-    with _ASK_LOCK:
+    with AGENT_LOCK:
         try:
             events = list(_stream(question, thread_id))
         except Exception as exc:  # noqa: BLE001 —— 工具不能把异常甩给客户端
@@ -118,9 +113,13 @@ def ask(question: str, session_id: str | None = None) -> dict:
         return {
             "status": "no_answer",
             "session_id": sid,
-            "message": "这一轮没产出答案。",
+            "message": "The agent produced no answer for this turn.",
             "log": log,
         }
+
+    # ⚠️ 记下【这一轮真正引用过的】doc_id —— save_qa 拿它建 qa 边
+    #    （比"从轨迹/正文反查"的兜底路径准，GUI 也是这么做的）
+    sessions.set_last_sources(sid, [s.get("doc_id", "") for s in sources])
 
     return {
         "status": "answered",
@@ -145,26 +144,28 @@ def _stream(question: str, thread_id: str):
 
 # ── 工具 2：search_documents ──────────────────────────────
 def search_documents(query: str, top_k: int = 8) -> list[dict]:
-    """在用户的私人文档库里做语义 + 关键词混合检索。
+    """Hybrid semantic + keyword search over the user's personal document library.
 
-    返回的是【片段】（父块级），不是整篇文档。每条带 parent_id，
-    需要整篇原文时用 get_document 取。
+    Returns passages (parent-chunk level), not whole documents. Each hit carries a
+    parent_id; call get_document when you need the full text.
 
-    ⚠️ 什么时候用这个、什么时候用 ask：
-      · 只想拿原始片段自己读、自己写答案 → 用这个
-      · 需要综合、推理、多跳、或者要的是文档里的【结论】 → 用 ask
-        （ask 内部会自己决定检索什么、检索几轮、要不要联网、要不要追问）
-      · 不确定时优先 ask。
+    Which tool to use:
+      - Use this when you want raw passages to read and reason over yourself.
+      - Use ask when the question needs synthesis, reasoning, multi-hop lookup, or
+        the conclusion the documents draw — ask decides what to search, how many
+        rounds, whether to use the web, and whether to ask the user first.
+      - When in doubt, prefer ask.
 
     Args:
-        query: 检索式。⚠️ 用文档里【实际出现的词】，中文就写中文，
-            别自己翻译成英文 —— 语料是中文的，翻译过去会召不回。
-        top_k: 返回几个片段，默认 8，最多 20。
-            ⚠️ 实际返回数可能少于 top_k —— DocMind 的检索按【分数断层】切，
-            相关性断崖处就停（这是它刻意的设计，不是 bug）。
+        query: The search query. Use terms that actually appear in the documents
+            and keep them in the documents' own language — do not translate.
+        top_k: Maximum number of passages to return. Default 8, max 20. The result
+            may contain FEWER than top_k: DocMind cuts the result set at a
+            relevance cliff, by design, not by accident.
 
     Returns:
-        list[dict]: 每条含 doc_id / title / score / parent_id / text / snippet 等
+        list[dict]: Each hit has doc_id / title / score / parent_id / text /
+            snippet and a few metadata fields.
     """
     from retrieval.backend import retrieve_local
 
@@ -175,18 +176,20 @@ def search_documents(query: str, top_k: int = 8) -> list[dict]:
 
 # ── 工具 3：list_documents ────────────────────────────────
 def list_documents() -> list[dict]:
-    """列出用户已经入库的所有文档。
+    """List every document currently in the user's library.
 
-    用来回答「我有哪些文档」「知识库里有没有关于 X 的东西」这类问题。
-    每条带 doc_id、标题、格式、字数、父子块数、tags、还有在文档关系图上的度数
-    （度数 = 和几篇文档有语义/引用关系 —— 度数高的多半是核心笔记）。
+    Use it for questions like "what documents do I have?" or "is there anything
+    about X in my library?". Each entry carries doc_id, title, format, length,
+    parent/child chunk counts, tags, and its degree in the document graph
+    (degree = how many other documents it is linked to; high-degree documents tend
+    to be the user's core notes).
 
-    ⚠️ 这个工具【不碰向量库】，所以在别的 DocMind 进程占着 Qdrant 锁时
-       它照样能用（search_documents 不行）。
+    This tool does NOT touch the vector store, so it keeps working while another
+    DocMind process holds the Qdrant lock (search_documents does not).
 
     Returns:
-        list[dict]: 每条含 doc_id / title / path / format / char_len /
-            n_parents / n_children / tags / degree / ingested_at
+        list[dict]: Each entry has doc_id / title / path / format / char_len /
+            n_parents / n_children / tags / degree / ingested_at.
     """
     from retrieval.backend import list_documents as _list_documents
 
@@ -195,38 +198,39 @@ def list_documents() -> list[dict]:
 
 # ── 工具 4：get_document ──────────────────────────────────
 def get_document(doc_id: str, max_chars: int = 4000, offset: int = 0) -> dict:
-    """取一篇文档的【全文】和元信息。
+    """Fetch the full text and metadata of one document.
 
-    和 search_documents 的区别是粒度：search 给的是片段（只有命中的那几段），
-    get_document 给的是整篇。
+    Granularity is the difference from search_documents: search returns only the
+    passages that matched, get_document returns the whole document.
 
-    什么时候需要：
-      · 用户问的是「完整结论」「全文」「这篇文章到底说了什么」
-      · 想看某篇文档的上下文（检索只命中了一段，前后文不在结果里）
-      · 想改 / 引用某篇文档的全文
+    Use it when:
+      - the user asks for a complete conclusion, the full text, or "what does this
+        article actually say";
+      - you need surrounding context that a matched passage alone does not give;
+      - you want to quote or edit the document as a whole.
 
-    ⚠️ 长文档会撑爆上下文 —— 所以正文是【分页】的：
-      返回的 has_more 为 true 时，用 offset += returned_chars 再调一次。
+    Long documents can overflow your context, so the text is paginated: when
+    has_more is true, call again with offset += returned_chars.
 
     Args:
-        doc_id: 文档 id（从 list_documents 或 search_documents 的结果里拿）。
-        max_chars: 这次最多返回多少字符，默认 4000，最多 20000。
-        offset: 从第几个字符开始读，默认 0。
+        doc_id: Document id, taken from list_documents or search_documents results.
+        max_chars: Maximum characters to return in this call. Default 4000, max 20000.
+        offset: Character offset to start reading from. Default 0.
 
     Returns:
         dict: {ok, doc_id, title, tags, ..., text, total_chars, returned_chars,
-            has_more, offset}；文档不存在时 ok=False 且带 error。
+            has_more, offset}. ok is False with an `error` when doc_id is unknown.
     """
     from retrieval.ingest import doc_full_text
     from retrieval.registry import DocRegistry
 
     doc_id = (doc_id or "").strip()
     if not doc_id:
-        return {"ok": False, "error": "doc_id 是空的"}
+        return {"ok": False, "error": "doc_id is empty"}
 
     meta = DocRegistry().get(doc_id)
     if not meta:
-        return {"ok": False, "error": f"文档不存在：{doc_id}"}
+        return {"ok": False, "error": f"No such document: {doc_id}"}
 
     text = doc_full_text(doc_id)
     max_chars = max(200, min(int(max_chars or 4000), 20000))
@@ -249,20 +253,24 @@ def get_document(doc_id: str, max_chars: int = 4000, offset: int = 0) -> dict:
 
 # ── 工具 5：search_web ────────────────────────────────────
 def search_web(query: str, top_k: int = 5) -> list[dict]:
-    """联网搜索（Tavily），拿外部的最新信息。
+    """Search the public web (Tavily) for information outside the user's documents.
 
-    ⚠️ 什么时候用、什么时候不用：
-      · 用户问的是【文档之外】的东西（最新消息、某个概念的定义、今天发生了什么）
-        → 先 search_web，必要时再 search_documents 对照用户的笔记
-      · 用户问的是「我笔记里怎么说的」→ **不要**用这个，用 ask 或 search_documents
-      · 不确定时优先 ask —— agent 自己会判断该不该联网
+    Which tool to use:
+      - Use this when the answer is NOT in the documents — recent events, official
+        documentation, general public knowledge. Combine it with search_documents
+        when you want to compare the web against the user's own notes.
+      - Do NOT use it for "what do my notes say about X" — use ask or
+        search_documents.
+      - When in doubt, prefer ask — the agent decides for itself whether to search
+        the web.
 
     Args:
-        query: 搜索词。联网检索支持中英文，英文的结果通常更多。
-        top_k: 返回几条，默认 5，最多 10。
+        query: Search terms. Web search covers many languages; English usually
+            returns more results.
+        top_k: Number of results to return. Default 5, max 10.
 
     Returns:
-        list[dict]: 每条含 title / url / score / text
+        list[dict]: Each result has title / url / score / text.
     """
     from retrieval.backend import search_web_tavily
 

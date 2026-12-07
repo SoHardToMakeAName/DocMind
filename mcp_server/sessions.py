@@ -21,6 +21,7 @@ daemon 重启后，客户端手里还攥着老的 session_id —— 查不到就
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
@@ -34,12 +35,23 @@ DB_PATH = Path(config.DATA_DIR) / "mcp_sessions.sqlite"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
-    session_id TEXT PRIMARY KEY,
-    thread_id  TEXT NOT NULL,
-    label      TEXT NOT NULL DEFAULT '',
-    created_at REAL NOT NULL,
-    updated_at REAL NOT NULL
+    session_id   TEXT PRIMARY KEY,
+    thread_id    TEXT NOT NULL,
+    label        TEXT NOT NULL DEFAULT '',
+    created_at   REAL NOT NULL,
+    updated_at   REAL NOT NULL,
+    last_sources TEXT NOT NULL DEFAULT ''
 );
+"""
+
+_MIGRATE_LAST_SOURCES = (
+    "ALTER TABLE sessions ADD COLUMN last_sources TEXT NOT NULL DEFAULT ''"
+)
+"""老表没有 last_sources 列 → 补上。
+
+⚠️ last_sources 存的是【最近一次 ask 真正引用过的 doc_id 列表】（JSON）。
+   save_qa 优先用它建 qa 边 —— 比"从轨迹/正文反查"的兜底路径准
+   （GUI 就是这么做的：优先用答案里真正引用过的那几篇）。
 """
 
 _lock = threading.Lock()
@@ -62,6 +74,10 @@ def _ensure_schema() -> None:
     conn = _connect()
     try:
         conn.execute(_SCHEMA)
+        # 老库补列（CREATE TABLE IF NOT EXISTS 不会给已有的表加列）
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)")}
+        if "last_sources" not in cols:
+            conn.execute(_MIGRATE_LAST_SOURCES)
         conn.commit()
     finally:
         conn.close()
@@ -154,6 +170,43 @@ def set_label(session_id: str, label: str) -> None:
             conn.commit()
         finally:
             conn.close()
+
+
+def set_last_sources(session_id: str, doc_ids: list[str]) -> None:
+    """记下【最近一次 ask 真正引用过的】doc_id 列表。
+
+    ⚠️ 给 save_qa 用 —— 它要拿这个建 qa 边（"这篇问答 ↔ 那轮问答引用过的原始文档"）。
+       没有它就只能走兜底路径（从轨迹/正文反查），那是召回级的，会有噪声。
+    """
+    if not session_id:
+        return
+    _ensure_schema()
+    payload = json.dumps([d for d in doc_ids if d], ensure_ascii=False)
+    with _lock:
+        conn = _connect()
+        try:
+            conn.execute(
+                "UPDATE sessions SET last_sources = ? WHERE session_id = ?",
+                (payload, session_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def get_last_sources(session_id: str) -> list[str]:
+    """读回最近一次 ask 引用过的 doc_id（没有记录 → 空列表）。"""
+    row = get(session_id)
+    if not row:
+        return []
+    raw = row.get("last_sources") or ""
+    if not raw:
+        return []
+    try:
+        out = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    return [str(x) for x in out if x]
 
 
 def list_sessions(limit: int = 50) -> list[dict]:

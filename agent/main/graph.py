@@ -52,8 +52,12 @@ DATA_DIR = config.DATA_DIR
 否则数据会散落在多个目录里。
 """
 
-CHECKPOINT_DB_PATH = DATA_DIR / "checkpoints.sqlite"
+CHECKPOINT_DB_PATH = config.CHECKPOINT_DB_PATH
 """对话历史数据库的完整路径。
+
+⚠️ 真正的定义在 config.py（可用 CHECKPOINT_DB_PATH 环境变量覆盖）；
+   这里只是【再导出】—— retrieval/qa_docs.py 是从这个模块 import 的，
+   保持那个 import 路径不变。
 
 ⚠️ 单独暴露出来 —— GUI 要直接查它（列会话），
    不必为了列个会话就把整个 checkpointer 拉起来。
@@ -75,7 +79,9 @@ def get_checkpointer():
     参考：agentic-rag-for-dummies 用 InMemorySaver（重启就丢），
           这里用 SqliteSaver 落盘。
     """
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    # ⚠️ 建的是【数据库文件所在目录】，不是 DATA_DIR ——
+    #    环境变量把库指到别处时，父目录可能还不存在。
+    CHECKPOINT_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     return SqliteSaver.from_conn_string(str(CHECKPOINT_DB_PATH))
 
 

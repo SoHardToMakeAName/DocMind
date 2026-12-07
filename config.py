@@ -161,6 +161,18 @@ REGISTRY_DB_PATH = Path(
 GRAPH_DB_PATH = Path(os.getenv("GRAPH_DB_PATH", str(DATA_DIR / "graph.sqlite")))
 """文档关系图的边表（节点在 registry.sqlite，边在这里）。"""
 
+CHECKPOINT_DB_PATH = Path(
+    os.getenv("CHECKPOINT_DB_PATH", str(DATA_DIR / "checkpoints.sqlite"))
+)
+"""对话历史数据库（LangGraph checkpointer）。
+
+⚠️ 按 thread_id 存每一轮的消息 —— 多轮对话能接上、追问能恢复，靠的就是它。
+
+⚠️ 它【不属于某个知识库】：对话是跨库的，所以默认留在 data/ 下，
+   不跟 DOCUMENTS_DIR / LIBRARY_DIR 走。要单独指走就用这个环境变量
+   （测试隔离、换库时用）。
+"""
+
 PARENT_STORE_DIR = Path(os.getenv("PARENT_STORE_DIR", str(DATA_DIR / "parent_store")))
 """父块存储（RAG 路径）。"""
 

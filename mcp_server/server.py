@@ -31,35 +31,83 @@ SERVER_NAME = "docmind"
 SERVER_VERSION = "0.1.0"
 
 INSTRUCTIONS = """\
-这是用户的**私人文档库**（DocMind）：几十篇本地笔记/论文/摘录，
-外加一个会自己决策的检索 agent。
+This server exposes the user's PERSONAL DOCUMENT LIBRARY (DocMind): a collection
+of local notes, papers and excerpts, plus an agent that decides how to search them.
 
-**怎么选工具**
-- 想【问】知识库、要结论、要综合、要推理、要引用 → `ask`
-- 只想【拿到原始片段】自己读 → `search_documents`
-- 想知道【有哪些文档】 → `list_documents`
-- 想要某篇的【全文】 → `get_document`
-- 问的是【文档之外】的东西（最新消息、概念定义）→ `search_web`
+Choosing a tool
+- To ASK the library for an answer, a conclusion, synthesis or reasoning -> `ask`
+- To get RAW PASSAGES to read yourself -> `search_documents`
+- To see WHAT DOCUMENTS exist -> `list_documents`
+- To get ONE document's full text -> `get_document`
+- For information OUTSIDE the documents (recent events, definitions) -> `search_web`
 
-**几个要记住的规矩**
-- `ask` 第一次调用不要传 session_id，返回值里会给你一个；
-  之后每次都要带上同一个值，多轮对话才能接上。
-- `ask` 返回 `status="need_clarification"` 时，agent 在反问你 ——
-  把 question 原样转达给用户，拿到回答后用**同一个 session_id** 再调一次。
-- 检索式用**文档里实际出现的中文词**，不要翻译成英文。
-- 答案里的 `[[S1]]` 是引用编号，对应 sources 里的 id —— 引用别人时带上。
+Rules worth remembering
+- Do not pass session_id on the first `ask` call; the result returns one. Pass that
+  same value on every later call so multi-turn context is preserved.
+- When `ask` returns status="need_clarification", the agent is asking the user
+  something. Relay `question` verbatim, then call ask again with the user's reply
+  and the SAME session_id.
+- Write search queries with terms that actually appear in the documents, in the
+  documents' own language. Do not translate them into another language.
+- `[[S1]]` markers in an answer are citation ids; `sources` maps each id to the
+  document it came from. Keep the markers when you quote or paraphrase the answer.
 """
 
 
-def build_server() -> MCPServer:
-    """组装 MCP server（注册所有工具）。"""
+WRITE_INSTRUCTIONS = """\
+
+Write tools (only present when the server is started with MCP_ENABLE_WRITE=1)
+- `add_document`      index a file and tag it. A file outside the library's
+                      document folder returns needs_confirmation and does nothing —
+                      ask the user, then retry with user_confirmed=True.
+- `add_tags`          APPEND tags to an existing document and rebuild its edges.
+                      Pass doc_id when you have it; an inexact path returns
+                      candidates and changes nothing — ask the user, do not guess.
+- `save_qa`           save this conversation as a QA document. Not idempotent.
+- `rebuild_graph`     full graph rebuild. Only when the user explicitly asks —
+                      DocMind already rebuilds on its own at a 10% threshold.
+- `delete_document`   irreversible; confirm with the user first.
+
+A file that is already indexed makes `add_document` a no-op. To change its tags,
+call `add_tags`.
+"""
+
+
+def _write_enabled() -> bool:
+    """写工具默认【不注册】—— 要显式开。"""
+    raw = os.getenv("MCP_ENABLE_WRITE")
+    if raw is None:
+        return False
+    return raw.strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def build_server(enable_write: bool | None = None) -> MCPServer:
+    """组装 MCP server（注册工具）。
+
+    ⚠️ enable_write=None → 读环境变量 MCP_ENABLE_WRITE（默认关）。
+       写工具是【能改用户文件】的，所以默认只读。
+    """
+    if enable_write is None:
+        enable_write = _write_enabled()
+
+    instructions = INSTRUCTIONS
+    if enable_write:
+        instructions = INSTRUCTIONS + WRITE_INSTRUCTIONS
+
+    # ⚠️ instructions 只能在构造时给 —— MCPServer.instructions 是只读属性
     mcp = MCPServer(
         name=SERVER_NAME,
         title="DocMind · 个人文档助手",
         version=SERVER_VERSION,
-        instructions=INSTRUCTIONS,
+        instructions=instructions,
     )
     register_read_tools(mcp)
+
+    if enable_write:
+        from mcp_server.tools_write import register_write_tools
+
+        register_write_tools(mcp)
+
     return mcp
 
 
