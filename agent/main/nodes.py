@@ -307,22 +307,52 @@ def search_web(state: DocMindState, web_graph: Any) -> dict:
 
 
 # ═══════════════════════════════════════════════════════════
+# clarify_ask —— 把追问写进对话历史
+# ═══════════════════════════════════════════════════════════
+def clarify_ask(state: DocMindState) -> dict:
+    """把 agent 要问的那句话【先写进对话历史】，然后才去 interrupt 等回答。
+
+    ⚠️ 为什么要有这个单独的节点（2026-12-04 加）：
+        原来追问和等待回答在同一个节点里 ——
+
+            question = ...
+            answer = interrupt({"question": question})   # ← 首次执行到这里抛异常
+            return {"messages": [AIMessage(question), HumanMessage(answer)]}
+
+        LangGraph 的规则是：节点在 interrupt() 处抛异常时，
+        它【本来要 return 的 state 更新会全部丢掉】
+        （langgraph/pregel/_runner.py 的 commit()：只存 INTERRUPT 那一条）。
+        → 结果就是：**用户一直没回答时，对话历史里只有用户那句提问，
+          agent 问了什么根本没记下来**。会话重载、翻历史都看不到它问过什么。
+
+        拆成两个节点就解决了：
+          orchestrator → clarify_ask（写 AIMessage）→ human_feedback（interrupt）
+        clarify_ask 在【上一个 super-step】里就写完了，历史里立刻有这条；
+        human_feedback 恢复时只需要补上用户的回答那一条。
+
+    ⚠️ 消息顺序仍然是 [用户提问, AI提问, 用户回答]：
+        clarify_ask 只写 AI 那条，human_feedback 恢复后只写用户那条。
+    """
+    question = state.get("clarification_question", "")
+    return {"messages": [AIMessage(content=question)]}
+
+
+# ═══════════════════════════════════════════════════════════
 # human_feedback —— 向用户澄清
 # ═══════════════════════════════════════════════════════════
 def human_feedback(state: DocMindState) -> dict:
-    """向用户提一个澄清问题，等回答后继续。
+    """等用户回答澄清问题，拿到回答后继续。
 
     用 interrupt() 而不是 interrupt_before：
       · interrupt() 在节点【内部】暂停，resume 时节点重跑，
-        interrupt() 直接返回用户的回答 —— 消息顺序天然正确
-        [用户提问, AI提问, 用户回答]
+        interrupt() 直接返回用户的回答
       · 这个节点不调 LLM，重跑没有浪费
 
-    恢复方式：graph.invoke(Command(resume=用户回答), config)
+    ⚠️ 2026-12-04 改动：追问那句话由**上一个节点** clarify_ask 写进历史了，
+       这里恢复后只补【用户的回答】那一条 —— 不要再写 AI 那条，否则会重复。
+       原因见 clarify_ask 的 docstring。
 
-    另一种写法（参考项目用的）：compile(interrupt_before=["human_feedback"])，
-    用户回答用 graph.update_state(config, {"messages":[HumanMessage(...)]}) 注入。
-    那种方式恢复时要手动控制消息插入顺序，更容易出错。
+    恢复方式：graph.invoke(Command(resume=用户回答), config)
     """
     question = state.get("clarification_question", "")
 
@@ -339,8 +369,8 @@ def human_feedback(state: DocMindState) -> dict:
     )
 
     return {
+        # ⚠️ 只补【用户的回答】那条 —— AI 追问那条已由 clarify_ask 写过了
         "messages": [
-            AIMessage(content=question),
             HumanMessage(content=str(answer)),
         ],
         # 本轮已追问次数 +1（edges.py 用它做上限兜底，防连环追问）

@@ -3,11 +3,17 @@
 拓扑：
     START → prepare_turn → orchestrator ─┬─(search_document)→ search_document ─┐
                                           ├─(search_web)────→ search_web ───────┤
-                                          ├─(clarify)───────→ human_feedback ───┤
+                                          ├─(clarify)───────→ clarify_ask ──────┤
+                                          │                        ↓            │
+                                          │                   human_feedback ──┤
                                           └─(answer)────────→ model → END       │
                                                                                  │
                                        ┌─────────────────────────────────────────┘
                                        └──→ orchestrator（回到循环）
+
+⚠️ clarify 走两个节点（clarify_ask → human_feedback）：
+    clarify_ask 先把追问写进对话历史，human_feedback 再 interrupt 等回答。
+    合成一个节点的话，用户不回答时那段 state 更新会被 LangGraph 丢掉。
 
 模式参考：agentic-rag-for-dummies 的主图拓扑
   · partial(node_fn, llm=llm) 注入依赖   (:29-34)
@@ -26,6 +32,7 @@ import config
 from agent.doc.graph import build_doc_graph
 from agent.main.edges import route_after_orchestrator
 from agent.main.nodes import (
+    clarify_ask,
     compress,
     human_feedback,
     model,
@@ -106,6 +113,12 @@ def build_graph(checkpointer=None):
     g.add_node("orchestrator", partial(orchestrator, llm=llm))
     g.add_node("search_document", partial(search_document, doc_graph=doc_graph))
     g.add_node("search_web", partial(search_web, web_graph=web_graph))
+    # ⚠️ clarify_ask 和 human_feedback 分成两个节点（2026-12-04）——
+    #    前者把追问写进对话历史，后者负责 interrupt 等回答。
+    #    合在一个节点里的坏处：interrupt 抛异常时，节点本来要 return 的
+    #    state 更新会被 LangGraph 丢掉 → 用户不回答的话，
+    #    历史里就只剩用户那句提问，agent 问过什么没记下来。
+    g.add_node("clarify_ask", clarify_ask)
     g.add_node("human_feedback", human_feedback)
     g.add_node("model", partial(model, llm=llm))
 
@@ -126,7 +139,7 @@ def build_graph(checkpointer=None):
         {
             "search_document": "search_document",
             "search_web": "search_web",
-            "clarify": "human_feedback",
+            "clarify": "clarify_ask",
             "answer": "model",
         },
     )
@@ -134,6 +147,7 @@ def build_graph(checkpointer=None):
     # 检索完 / 澄清完 → 回到 orchestrator 继续判断
     g.add_edge("search_document", "orchestrator")
     g.add_edge("search_web", "orchestrator")
+    g.add_edge("clarify_ask", "human_feedback")
     g.add_edge("human_feedback", "orchestrator")
 
     # 写完答案 → 结束
