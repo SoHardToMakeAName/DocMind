@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS documents (
     n_parents    INTEGER,
     n_children   INTEGER,
     ingested_at  REAL NOT NULL,
-    updated_at   REAL NOT NULL
+    updated_at   REAL NOT NULL,
+    is_new       INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_documents_path ON documents(path);
@@ -50,7 +51,20 @@ class DocRegistry:
         #    dict(row) 会报 "dictionary update sequence element #0 has length 10"
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
+        self._migrate_is_new()
         self._conn.commit()
+
+    def _migrate_is_new(self) -> None:
+        """老库没有 is_new 列 → 补上。
+
+        ⚠️ 老文档一律算【旧】（DEFAULT 0）—— 它们已经建过边了，
+           不该因为加了这一列就触发一次全量重建。
+        """
+        cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(documents)")}
+        if "is_new" not in cols:
+            self._conn.execute(
+                "ALTER TABLE documents ADD COLUMN is_new INTEGER NOT NULL DEFAULT 0"
+            )
 
     # ── 写 ────────────────────────────────────────────────
     def upsert(
@@ -64,14 +78,20 @@ class DocRegistry:
         summary: str | None = None,
         n_parents: int = 0,
         n_children: int = 0,
+        is_new: int = 1,
     ) -> None:
+        """写入/更新一篇文档。
+
+        ⚠️ is_new 默认 1 —— 刚入库的文档算"新增"，
+           全量重建之后由 mark_all_old() 统一清零。
+        """
         now = time.time()
         with self._lock:
             self._conn.execute(
                 "INSERT OR REPLACE INTO documents"
                 " (doc_id, path, title, format, char_len, tags_json, summary,"
-                "  n_parents, n_children, ingested_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "  n_parents, n_children, ingested_at, updated_at, is_new)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     doc_id,
                     path,
@@ -84,6 +104,7 @@ class DocRegistry:
                     n_children,
                     now,
                     now,
+                    int(bool(is_new)),
                 ),
             )
             self._conn.commit()
@@ -142,6 +163,31 @@ class DocRegistry:
 
     def count(self) -> int:
         return self._conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+
+    def count_new(self) -> int:
+        """库里【新增】文档数 —— 上次全量重建之后入库的。
+
+        ⚠️ 为什么要有这个（而不是"当前总数 − 上次重建时的总数"）：
+           差值法处理不了【删一批又加一批】—— 净增 0 就永远不重建，
+           但实际有一批新文档的边是"增量算出来的、没看过全局"。
+           is_new 是每篇文档自己的状态，删掉旧文档不会把新文档的标记带走。
+        """
+        return self._conn.execute(
+            "SELECT COUNT(*) FROM documents WHERE is_new = 1"
+        ).fetchone()[0]
+
+    def mark_all_old(self) -> int:
+        """把所有文档标成"旧"（全量重建之后调）。返回改了几行。"""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE documents SET is_new = 0 WHERE is_new = 1"
+            )
+            self._conn.commit()
+            return cur.rowcount
+
+    # ⚠️ 故意【没有】mark_new(doc_id)：
+    #    add_tags 改 tag 之后不标新 —— 它本身就会调 build_edges_for_doc
+    #    重建那篇文档的语义边，图结构已经更新了，不该再去触发全量重建。
 
     @staticmethod
     def _to_dict(row) -> dict:

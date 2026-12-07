@@ -346,6 +346,9 @@ def build_edges(
     # ── 记下"刚重建过"—— 增量建边时用它判断什么时候该再重建一次 ──
     mark_rebuilt(graph, len(docs))
 
+    # ── 全量重建过了 → 所有文档的"新增"标记清零，下次从 0 开始数 ──
+    registry.mark_all_old()
+
     return stats
 
 
@@ -444,27 +447,33 @@ def build_edges_for_doc(
 def should_full_rebuild(registry, graph: DocGraph, growth: float | None = None) -> bool:
     """该不该做一次全量重建？
 
-    规则：距离上次全量重建，文档数增长了【10%】就重建。
+    规则：库里【新增文档】数达到当前文档总数的【10%】就重建。
 
     ⚠️ 为什么要有这条：
        增量建边只处理新文档自己的 tag，
        所以"老文档之间的边"会随着文档变多越来越旧。
        定期全量重建一次，把这些陈旧的边刷新掉。
 
-    ⚠️ 第一次（没记录过）→ 返回 True（顺便建立基线）。
+    ⚠️ 为什么用 is_new 字段，而不是"当前总数 − 上次重建时的总数"：
+       差值法有个盲区 ——【删一批又加一批】净增 0，就永远不重建，
+       但实际有一批新文档的边是"增量算出来的、没看过全局"。
+       is_new 是每篇文档自己的状态，删掉旧文档不会把新文档的标记带走。
+
+    ⚠️ 图从没全量重建过（没有基线）→ 返回 True，先建一次。
     """
     growth = config.GRAPH_REBUILD_GROWTH if growth is None else growth
-    n_now = registry.count()
+
     last = graph.get_meta(META_LAST_REBUILD)
     if last is None:
         return True
-    try:
-        last_n = int(last)
-    except ValueError:
-        return True
 
-    need = max(1, int(last_n * growth + 0.999))
-    return (n_now - last_n) >= need
+    n_new = registry.count_new()
+    if n_new <= 0:
+        return False
+
+    n_total = registry.count()
+    need = max(1, int(n_total * growth + 0.999))
+    return n_new >= need
 
 
 def mark_rebuilt(graph: DocGraph, n_docs: int) -> None:
