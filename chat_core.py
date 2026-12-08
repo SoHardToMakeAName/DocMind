@@ -13,7 +13,9 @@
     {"kind": "user",       "content": str}
     {"kind": "answer",     "content": str, "clarify": bool}
     {"kind": "metadata",   "title": str, "log": str, "duration": float|None}
-    {"kind": "sources",    "items": [ {...} ]}
+    {"kind": "sources",    "items": [ {...} ], "total": int, "used": bool}
+        items = 答案【真正引用过】的来源；只有模型没给"用到的资料"清单时才是全量（used=False）
+        total = 这一轮检索到的材料总数（不管有没有被引用）
     {"kind": "error",      "content": str}
 
 ⚠️ 澄清（interrupt）也走同一个流：kind="answer" 且 clarify=True。
@@ -156,6 +158,29 @@ def _fmt_sources(sources: list[dict], mapping: dict[str, str] | None = None) -> 
     return out
 
 
+def _used_sources(sources: list[dict], mapping: dict[str, str]) -> tuple[list[dict], bool]:
+    """只留答案【真正引用过】的那些来源。返回 (来源, 这次筛选是否可信)。
+
+    ⚠️ 过滤必须放在这里（而不是各个界面里）——
+       "这一轮引用了谁"是事实，GUI / CLI / MCP 该拿到同一份。
+       早先只有 GUI 自己筛（gui.py 的 _cited_doc_ids / _sources_block），
+       CLI 和 MCP 把"检索到的全量"当成了"引用"，存 QA 时连出一堆噪声边。
+
+    ⚠️ 按【原始 source_id】匹配，不按重编号后的 id ——
+       未引用的来源保留着旧编号，会和重编号后的撞号。
+
+    ⚠️ 一个都没匹配上（模型把清单格式写歪了 / 列了不存在的编号）→
+       当作"没给清单"：全量返回且标记不可信，
+       消费方标成"检索到的材料"、不拿它建边。宁可多列，不能清空。
+    """
+    if not mapping:
+        return list(sources), False
+    used = [s for s in sources if s.get("source_id") in mapping]
+    if not used:
+        return list(sources), False
+    return used, True
+
+
 # 轨迹信号的 kind → 中文名（算耗时分解用）
 _STAGE_NAMES = {
     "decision": "编排",
@@ -265,10 +290,13 @@ def stream(query: str, thread_id: str) -> Iterator[dict]:
     sources = result.get("sources", [])
     search_count = result.get("search_count", 0)
 
+    used, is_used = _used_sources(sources, mapping)
     breakdown = _timing_breakdown(result.get("turn_id", ""), duration)
     log = (
         f"动作={action or '-'} · 检索 {search_count} 次 · "
-        f"来源 {len(sources)} 条 · 总耗时 {duration:.1f}s"
+        f"材料 {len(sources)} 条 · "
+        + (f"引用 {len(used)} 条" if is_used else "模型没给引用清单")
+        + f" · 总耗时 {duration:.1f}s"
     )
     if breakdown:
         log += f"　|　{breakdown}"
@@ -281,7 +309,12 @@ def stream(query: str, thread_id: str) -> Iterator[dict]:
     }
 
     if sources:
-        yield {"kind": "sources", "items": _fmt_sources(sources, mapping)}
+        yield {
+            "kind": "sources",
+            "items": _fmt_sources(used, mapping),
+            "total": len(sources),
+            "used": is_used,
+        }
 
 
 def new_thread_id(prefix: str = "gui") -> str:

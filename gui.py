@@ -161,7 +161,7 @@ def respond(text, history, thread_id, selected, cited):
             # ⚠️ 记下"这次回答真正引用了哪几篇"（S 号 → doc_id）——
             #    存 QA 文档时按这个建边（9 篇就建 9 条边，不是 30 条）
             cited = _cited_doc_ids(items, last_answer)
-            block = _sources_block(items, last_answer)
+            block = _sources_block(items, last_answer, total=ev.get("total"))
             if block:
                 history.append({"role": "assistant", "content": block})
         elif kind == "error":
@@ -284,7 +284,7 @@ def update_picked(history, selected) -> str:
     )
 
 
-def _sources_block(items: list[dict], answer: str = "") -> str:
+def _sources_block(items: list[dict], answer: str = "", total: int | None = None) -> str:
     """把来源拼成【纯文本】块。
 
     ⚠️ 为什么不用 markdown：
@@ -293,9 +293,9 @@ def _sources_block(items: list[dict], answer: str = "") -> str:
        所以这里输出纯文本，行尾加两个空格（markdown 的硬换行），
        字号就和正文完全一样。
 
-    ⚠️ 只列 LLM 自己声明"用到"的那些 ——
-       检索一次会召回十几篇文档，但答案通常只用得上三五篇。
-       把三十来篇全列成"引用来源"是误导。
+    ⚠️ items 已经被 chat_core 筛成"答案真正引用过的那几篇"了
+       （过滤在共享层，CLI / MCP 拿到的也是筛过的）；
+       total = 这一轮检索到的材料总数，用来显示"检索到 N 篇，其中 M 篇被引用"。
     """
     if not items:
         return ""
@@ -317,7 +317,7 @@ def _sources_block(items: list[dict], answer: str = "") -> str:
                 #    看着像不相关；160 字基本能看到命中的那句。
                 snip = s["snippet"].replace(chr(10), " ").strip()
                 lines.append(f"　　{snip[:160]}" + ("…" if len(snip) > 160 else ""))
-        rest = len(items) - len(used)
+        rest = (total if total is not None else len(items)) - len(used)
         if rest > 0:
             lines.append(f"（本次检索到 {len(items)} 篇材料，其中 {len(used)} 篇被引用）")
         return "  \n".join(lines)

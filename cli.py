@@ -207,9 +207,28 @@ def main() -> int:
             elif kind == "metadata":
                 print(f"   [决策] {ev.get('log', '')}")
             elif kind == "sources":
-                for s in ev.get("items", []):
+                # ⚠️ items 已经是 chat_core 筛过的【真正引用过】的那几篇；
+                #    只有模型没给"用到的资料"清单时才是全量（used=False）——
+                #    那时不能当引用，cited 留空，/save_qa 走兜底路径。
+                items = ev.get("items", [])
+                total = ev.get("total", len(items))
+                if last_ai is not None and ev.get("used"):
+                    for s in items:
+                        did = s.get("doc_id")
+                        if did and did not in last_ai["cited"]:
+                            last_ai["cited"].append(did)
+                if ev.get("used"):
+                    print(f"   📎 用到的资料（引用 {len(items)} 篇 / 检索到 {total} 篇）")
+                else:
+                    print(f"   📚 本次检索到的材料（{len(items)} 篇，模型没给引用清单）")
+                for s in items:
                     path = s.get("path") or ""
                     print(f"          {s.get('id')}: {s.get('title', '')} {path}".rstrip())
+                    # ⚠️ 摘录 = 【命中的那个子块】的原文（不是父块全文），和 GUI 的来源块一致。
+                    #    换行替成空格，否则终端里会碎成好几行。
+                    snip = (s.get("snippet") or "").replace("\n", " ").strip()
+                    if snip:
+                        print(f"             {snip[:160]}" + ("…" if len(snip) > 160 else ""))
             elif kind == "error":
                 print(f"   ❌ {ev.get('content')}")
 

@@ -43,6 +43,8 @@ def ask(question: str, session_id: str | None = None) -> dict:
     `status` has three possible values:
       - "answered": `answer` holds the answer text (with [[S1]]-style citation
         markers) and `sources` maps each marker to the document it came from.
+        `sources` lists only the documents the answer actually cited, not
+        everything that was retrieved.
       - "need_clarification": the agent needs information only the user has.
         `question` holds its question. Relay `question` to the user verbatim,
         then call ask again with the user's reply and the SAME session_id.
@@ -82,6 +84,7 @@ def ask(question: str, session_id: str | None = None) -> dict:
 
     answer = ""
     sources: list[dict] = []
+    used = False
     log = ""
     duration = None
 
@@ -105,6 +108,9 @@ def ask(question: str, session_id: str | None = None) -> dict:
             answer = ev.get("content", "") or ""
         elif kind == "sources":
             sources = formatting.trim_sources(ev.get("items") or [])
+            # ⚠️ used=False = 模型没给"用到的资料"清单，items 是检索到的全量，
+            #    不能当"引用"用 —— save_qa 会退回兜底路径。
+            used = bool(ev.get("used"))
         elif kind == "metadata":
             log = ev.get("log", "") or ""
             duration = ev.get("duration")
@@ -118,8 +124,11 @@ def ask(question: str, session_id: str | None = None) -> dict:
         }
 
     # ⚠️ 记下【这一轮真正引用过的】doc_id —— save_qa 拿它建 qa 边
-    #    （比"从轨迹/正文反查"的兜底路径准，GUI 也是这么做的）
-    sessions.set_last_sources(sid, [s.get("doc_id", "") for s in sources])
+    #    （比"从轨迹/正文反查"的兜底路径准，GUI / CLI 也是这么做的）。
+    #    清单缺失时写空列表而不是跳过 —— 否则上一轮残留的值会被这一轮的 save_qa 误用。
+    sessions.set_last_sources(
+        sid, [s.get("doc_id", "") for s in sources] if used else []
+    )
 
     return {
         "status": "answered",
