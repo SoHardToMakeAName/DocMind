@@ -24,7 +24,13 @@ from retrieval.registry import DocRegistry
 
 SUPPORTED_SUFFIXES = {".md", ".txt", ".pdf"}
 
-RESERVED_NAMES = {"tags.txt"}
+RESERVED_NAMES = {"tags.txt", "tags.md"}
+"""保留文件名 —— 不是文档，入库时跳过。
+
+⚠️ tags.md 是【批量打 tag 的清单】（add_folder 生成、apply_tags 读），
+   它是 .md 后缀，不加进这里就会被当普通文档切块 + 向量化，
+   然后在检索里被召回。tags.txt 是老版本的手工清单。
+"""
 """主人的 tag 清单文件，不是文档。
 
 ⚠️ 它就在 documents 目录下，会被当成 .txt 文档入库 ——
