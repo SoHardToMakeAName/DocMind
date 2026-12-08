@@ -175,25 +175,43 @@ def search_documents(query: str, top_k: int = 8) -> list[dict]:
 
 
 # ── 工具 3：list_documents ────────────────────────────────
-def list_documents() -> list[dict]:
+def list_documents(include_neighbors: bool = True) -> list[dict]:
     """List every document currently in the user's library.
 
-    Use it for questions like "what documents do I have?" or "is there anything
-    about X in my library?". Each entry carries doc_id, title, format, length,
-    parent/child chunk counts, tags, and its degree in the document graph
-    (degree = how many other documents it is linked to; high-degree documents tend
-    to be the user's core notes).
+    Use it for questions like "what documents do I have?", "is there anything
+    about X in my library?" or "which notes are related to this one?". Each entry
+    carries doc_id, title, format, length, parent/child chunk counts, tags, its
+    degree in the document graph (degree = the number of distinct documents it is
+    linked to, so it always equals len(neighbors); high-degree documents tend to
+    be the user's core notes), and its one-hop neighbours.
+
+    `neighbors` lists every document directly linked to this one, each with the
+    kinds of link that connect them:
+      - "link"  an explicit [[wiki-style]] reference in the text
+      - "sem"   a semantic edge: the two documents are close in the retrieval
+                space of one of this document's tags
+      - "qa"    this document is a saved QA that cited the other one
+    Neighbours are undirected, and one pair can be linked in several ways.
 
     This tool does NOT touch the vector store, so it keeps working while another
     DocMind process holds the Qdrant lock (search_documents does not).
 
+    Args:
+        include_neighbors: Include each document's `neighbors` list. Default True.
+            Set False when you only need the inventory — on a large library the
+            neighbour lists dominate the response.
+
     Returns:
         list[dict]: Each entry has doc_id / title / path / format / char_len /
-            n_parents / n_children / tags / degree / ingested_at.
+            n_parents / n_children / tags / degree / neighbors / ingested_at.
     """
     from retrieval.backend import list_documents as _list_documents
 
-    return _list_documents()
+    docs = _list_documents()
+    if not include_neighbors:
+        for d in docs:
+            d.pop("neighbors", None)
+    return docs
 
 
 # ── 工具 4：get_document ──────────────────────────────────

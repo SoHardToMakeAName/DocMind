@@ -373,7 +373,13 @@ def list_documents() -> list[dict]:
     """列出所有已入库的文档（按入库顺序）。
 
     给 /listdoc 用。返回的每一项带够定位的信息：doc_id、标题、路径、格式、
-    大小、父块/子块数、tags、图上的度数。
+    大小、父块/子块数、tags、图上的度数，**以及它的一跳邻居**。
+
+    ⚠️ neighbors 是【无向】的：图上存的是 (src<dst) 一条边，读的时候当无向处理。
+       同一对文档可能有好几种边（显式引用 + tag 语义），所以 kinds 是列表。
+    ⚠️ degree = **邻居数**（按邻居去重），所以它恒等于 len(neighbors)。
+       一对文档有 link+sem 两条边也只算一个邻居 —— 用户问"和几篇文档相关"
+       时这个数才对得上。
     """
     from retrieval.doc_graph import get_graph
     from retrieval.registry import DocRegistry
@@ -381,10 +387,23 @@ def list_documents() -> list[dict]:
     registry = DocRegistry()
     rows = registry.list_all()
 
+    # ── 图：一跳邻居 ──
+    #    一次扫全部边建邻接表（O(E)），比每篇调一次 graph.neighbors() 省。
+    #
+    #    ⚠️ 这里报的 degree 是【邻居数】（按邻居去重），不是边行数 ——
+    #       对用户来说"和几篇文档相关"更符合直觉，而且和下面 neighbors 的
+    #       条数一致（否则同一篇会给出两个对不上的数）。
+    #       注意 DocGraph.degree() 仍是【按边行数】的口径（运维脚本在用），
+    #       两者故意不同：那边算的是"图上的边数"，这边算的是"相关的文档数"。
+    adj: dict[str, dict[str, set[str]]] = {}
     try:
-        degree = get_graph().degree()
+        for src, dst, kind in get_graph().edges():
+            adj.setdefault(src, {}).setdefault(dst, set()).add(kind)
+            adj.setdefault(dst, {}).setdefault(src, set()).add(kind)
     except Exception:  # noqa: BLE001 —— 图坏了不该让 /listdoc 挂掉
-        degree = {}
+        adj = {}
+
+    titles = {r["doc_id"]: r.get("title", "") for r in rows}
 
     out = []
     for r in rows:
@@ -398,7 +417,15 @@ def list_documents() -> list[dict]:
                 "n_parents": r.get("n_parents", 0),
                 "n_children": r.get("n_children", 0),
                 "tags": r.get("tags", []),
-                "degree": degree.get(r["doc_id"], 0),
+                "degree": len(adj.get(r["doc_id"], {})),
+                "neighbors": [
+                    {
+                        "doc_id": nid,
+                        "title": titles.get(nid, ""),
+                        "kinds": sorted(kinds),
+                    }
+                    for nid, kinds in sorted(adj.get(r["doc_id"], {}).items())
+                ],
                 "ingested_at": r.get("ingested_at", 0),
             }
         )
