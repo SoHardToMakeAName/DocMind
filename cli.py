@@ -133,6 +133,9 @@ def main() -> int:
 
     print(BANNER)
 
+    # ⚠️ 本地模型是懒加载单例 —— 不预加载的话第一轮回答要等十几秒，
+    #    看起来像卡住了。启动时加载完，第一句就是秒回（和 GUI 走同一个函数）。
+    chat_core.preload_models()
 
     # ⚠️ 对话逻辑在 chat_core.stream() —— GUI 和 CLI 走的是【同一条路】。
     #    这里只是"把它打印出来"的薄适配器。

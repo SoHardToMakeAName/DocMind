@@ -811,25 +811,10 @@ def build_ui():
 def preload_models() -> None:
     """启动时就把本地模型加载好。
 
-    ⚠️ 为什么要提前加载：
-       嵌入模型（Qwen3-Embedding-0.6B）和 rerank 模型是【懒加载单例】，
-       第一次检索时才加载 —— 于是"用户的第一句话"要等十几秒，
-       看起来像卡住了（其实是在加载模型）。
-       服务启动时加载完，第一句话就是秒回。
-
-    ⚠️ 加载失败不能挡住启动 —— 检索会退化成报错，但界面还能用。
+    ⚠️ 实现在 chat_core.preload_models —— GUI 和 CLI 共用一份，
+       别各写一遍（CLI 之前就没写，第一轮回答要等模型加载）。
     """
-    print("预加载本地模型（嵌入 + rerank）…")
-    t0 = time.time()
-    try:
-        from retrieval.backend import get_store
-        from retrieval.rerank import get_reranker
-
-        get_store()      # 嵌入模型 + 向量库
-        get_reranker()   # 精排模型
-        print(f"  ✅ 模型就绪（{time.time() - t0:.1f}s）")
-    except Exception as exc:  # noqa: BLE001
-        print(f"  ⚠️ 模型加载失败：{type(exc).__name__}: {exc}")
+    chat_core.preload_models()
 
 
 def main() -> int:
