@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -436,6 +437,147 @@ def do_upload(file_obj, tags_text: str = ""):
 # ═══════════════════════════════════════════════════════════
 # 💾 保存对话记录
 # ═══════════════════════════════════════════════════════════
+def _pick_folder() -> str | None:
+    """弹系统原生的"选择文件夹"对话框。
+
+    返回：选中的路径；用户取消 = ""；对话框打不开 = None。
+
+    ⚠️ 为什么用子进程跑 tkinter：
+       Gradio 的事件处理跑在 worker 线程里，而 tkinter 只能在主线程用 ——
+       开个子进程就没有这个限制（GUI 是本机应用，对话框开在 server 这台机器上）。
+    """
+    code = (
+        "import tkinter as tk; from tkinter import filedialog; "
+        "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+        f"p = filedialog.askdirectory(title='选择要导入的文件夹', initialdir={os.getcwd()!r}); "
+        "r.destroy(); print(p or '', end='')"
+    )
+    try:
+        out = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+    except Exception:  # noqa: BLE001 —— 起不来子进程 / 超时
+        return None
+    if out.returncode != 0:
+        return None
+    return (out.stdout or "").strip()
+
+
+def do_start_folder_import():
+    """点「📁 从文件夹批量建库」：弹对话框选文件夹 → 立刻出预览（不动任何东西）。
+
+    返回 (状态区, 确认按钮, 记住的路径)。路径存 gr.State，界面上没有输入框。
+    """
+    picked = _pick_folder()
+    if picked is None:
+        return (
+            gr.update(value="❌ 打不开文件对话框（这台机器没有图形环境？）", visible=True),
+            gr.update(visible=False),
+            "",
+        )
+    if not picked:
+        return (
+            gr.update(value="（没有选择文件夹）", visible=True),
+            gr.update(visible=False),
+            "",
+        )
+    status, confirm = do_folder_preview(picked)
+    return status, confirm, picked
+
+
+def do_folder_preview(path: str):
+    """/add_folder 的第一步：只预览要复制什么，不动任何东西。"""
+    from retrieval.folder_import import preview_import
+
+    if not (path or "").strip():
+        return gr.update(value="❌ 先点「📁 从文件夹批量建库」", visible=True), gr.update(visible=False)
+
+    prev = preview_import(path.strip())
+    if not prev.get("ok"):
+        return gr.update(value=f"❌ {prev['error']}", visible=True), gr.update(visible=False)
+
+    files = prev["files"]
+    shown = "\n".join(f"  - `{f}`" for f in files[:12])
+    more = f"\n  - … 另有 {len(files) - 12} 个" if len(files) > 12 else ""
+    return (
+        gr.update(
+            value=(
+                f"📁 将从 `{prev['source']}` 复制 **{prev['file_count']}** 个文件"
+                f"（{prev['total_bytes'] / 1024:.1f} KB）到 `{prev['target']}`\n\n"
+                f"{shown}{more}\n\n"
+                "⚠️ 扁平放置（不建子目录）。确认后点「✅ 确认导入」。"
+            ),
+            visible=True,
+        ),
+        gr.update(visible=True),
+    )
+
+
+def do_folder_import(path: str):
+    """/add_folder 的第二步：真复制 + 入库 + 生成 tags.md。"""
+    from retrieval.backend import get_store
+    from retrieval.folder_import import import_folder
+
+    res = import_folder(path.strip(), store=get_store())
+    if not res.get("ok"):
+        return gr.update(value=f"❌ {res['error']}", visible=True), gr.update(visible=False)
+
+    lines = [
+        f"✅ 复制了 **{res['copied_count']}** 个文件，知识库现在共 "
+        f"**{res['documents']}** 篇文档",
+        f"📝 清单：`{res['manifest']}`",
+    ]
+    if res["ingest_errors"]:
+        lines.append(f"\n⚠️ {len(res['ingest_errors'])} 个文件入库失败：")
+        for e in res["ingest_errors"][:5]:
+            lines.append(f"- `{e['path']}`：{e['error']}")
+    lines.append(
+        "\n下一步：在 tags.md 里给文档填 tag（留空 = 跳过），然后点「🏷 应用 tags.md」"
+    )
+    return gr.update(value="\n".join(lines), visible=True), gr.update(visible=False)
+
+
+def do_apply_tags():
+    """/apply_tags —— 按 documents/tags.md 批量打 tag + 重建边。"""
+    from retrieval.backend import get_store
+    from retrieval.doc_graph import get_graph
+    from retrieval.registry import DocRegistry
+    from retrieval.tags_manifest import apply_manifest, manifest_path
+
+    path = manifest_path()
+    if not path.exists():
+        return gr.update(
+            value=f"❌ 找不到 `{path}`\n\n先用「📁 预览导入」生成它。", visible=True
+        )
+
+    try:
+        res = apply_manifest(registry=DocRegistry(), graph=get_graph(), store=get_store())
+    except Exception as exc:  # noqa: BLE001
+        return gr.update(value=f"❌ 失败：{type(exc).__name__}: {exc}", visible=True)
+
+    lines = [
+        f"✅ 改了 **{len(res['updated'])}** 篇的 tag，"
+        f"建了 {res['edges'].get('sem', 0)} 条语义边"
+        f"（mode={res['edges'].get('mode')}）"
+    ]
+    if res["blank"]:
+        lines.append(f"⏭ {len(res['blank'])} 篇 tag 留空，跳过（没覆盖）")
+    if res["unchanged"]:
+        lines.append(f"= {len(res['unchanged'])} 篇 tag 没变")
+    if res["unresolved"]:
+        lines.append(f"\n⚠️ 清单里这 {len(res['unresolved'])} 个文件在库里找不到：")
+        lines += [f"- `{n}`" for n in res["unresolved"][:8]]
+    if res["ambiguous"]:
+        lines.append(f"\n⚠️ 同名多篇，没法确定：{res['ambiguous'][:5]}")
+    if res["unparsed"]:
+        lines.append(f"\n⚠️ {len(res['unparsed'])} 行没能解析（不是列表项）：")
+        lines += [f"- `{u}`" for u in res["unparsed"][:5]]
+    return gr.update(value="\n".join(lines), visible=True)
+
+
 def do_save_records(history, thread_id, selected, title_in, cited):
     """把勾选的对话记录存成一篇文档（并和它引用的原始文档建边）。
 
@@ -598,6 +740,17 @@ def build_ui():
 
         status = gr.Markdown("", elem_id="docmind-status", visible=False)
 
+        # ── 从文件夹批量建库（add_folder + apply_tags）──
+        #    ⚠️ 只有按钮，没有输入框：点第一个按钮弹对话框选文件夹，选完直接出预览
+        #      （不动任何东西），确认后才复制进库。选中的路径记在 gr.State 里。
+        with gr.Row():
+            folder_state = gr.State("")  # 上一步选中的文件夹（给「确认导入」用）
+            start_folder_btn = gr.Button("📁 从文件夹批量建库", scale=1, min_width=170)
+            confirm_folder_btn = gr.Button(
+                "✅ 确认导入", variant="primary", scale=1, min_width=110, visible=False
+            )
+            apply_tags_btn = gr.Button("🏷 应用 tags.md", scale=1, min_width=130)
+
         # ── 事件 ──
         send.click(
             respond,
@@ -638,6 +791,17 @@ def build_ui():
             inputs=[history, thread_id, selected, title_tb, cited],
             outputs=[status, title_tb],
         )
+        # ── 批量建库：点按钮选文件夹（出预览）→ 确认导入 → 应用 tags.md ──
+        start_folder_btn.click(
+            do_start_folder_import,
+            outputs=[status, confirm_folder_btn, folder_state],
+        )
+        confirm_folder_btn.click(
+            do_folder_import,
+            inputs=[folder_state],
+            outputs=[status, confirm_folder_btn],
+        )
+        apply_tags_btn.click(do_apply_tags, outputs=[status])
 
         demo.load(lambda: chat_core.new_thread_id(), outputs=[thread_id])
 

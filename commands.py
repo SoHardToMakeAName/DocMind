@@ -19,6 +19,9 @@ import json
 from typing import Any
 
 HELP = """可用命令：
+  /add_folder <路径>  从文件夹批量建库（复制+入库+生成 tags.md，会二次确认）
+  /apply_tags         按 documents/tags.md 批量打 tag + 重建边
+  /save_qa            选一段对话存成 QA 文档（↑ 选起点，回车确认）
   /listdoc            列出所有已入库的文档
   /deldoc <doc_id>    删除一篇文档（会二次确认）
   /tag <doc_id> <标签> 给文档打标签（tag 是语义建边的入口）
@@ -121,6 +124,150 @@ def cmd_deldoc(arg: str, confirmed: bool = False) -> str:
         f"父块{'✓' if removed['parent_store'] else '✗'} "
         f"向量{'✓' if removed['vectors'] else '✗'} "
         f"边 {removed['edges']} 条"
+    )
+
+
+def cmd_add_folder(arg: str, confirmed: bool = False) -> str:
+    """/add_folder <路径> —— 从文件夹批量建库。
+
+    ⚠️ 两步走：先预览（列出要复制什么），用户确认后才真复制。
+       CLI 适配器看到返回里有「确认」就会问一句（和 /deldoc 同一套）。
+    """
+    from retrieval.folder_import import import_folder, preview_import
+
+    if not arg:
+        return "用法：/add_folder <文件夹路径>"
+
+    prev = preview_import(arg)
+    if not prev.get("ok"):
+        return f"❌ {prev['error']}"
+
+    if not confirmed:
+        files = prev["files"]
+        shown = "\n".join(f"    {f}" for f in files[:15])
+        more = f"\n    … 另有 {len(files) - 15} 个" if len(files) > 15 else ""
+        return (
+            f"将从 {prev['source']}\n"
+            f"复制 {prev['file_count']} 个文件"
+            f"（{prev['total_bytes'] / 1024:.1f} KB）到 {prev['target']}\n"
+            f"  （扁平放置，不建子目录）\n"
+            f"{shown}{more}\n\n"
+            "⚠️ 确认请输入 y —— 这会把文件【复制】进知识库"
+        )
+
+    from retrieval.backend import get_store
+
+    res = import_folder(arg, store=get_store())
+    if not res.get("ok"):
+        return f"❌ {res['error']}"
+
+    lines = [
+        f"✅ 复制了 {res['copied_count']} 个文件，入库后共 {res['documents']} 篇文档",
+        f"📝 清单：{res['manifest']}",
+    ]
+    if res["ingest_errors"]:
+        lines.append(f"⚠️ {len(res['ingest_errors'])} 个文件入库失败：")
+        for e in res["ingest_errors"][:5]:
+            lines.append(f"    {e['path']}：{e['error']}")
+    lines.append(
+        "\n下一步：在 tags.md 里给文档填 tag（留空 = 跳过），然后 /apply_tags"
+    )
+    return "\n".join(lines)
+
+
+def cmd_apply_tags() -> str:
+    """/apply_tags —— 按 documents/tags.md 批量打 tag + 重建边。"""
+    from retrieval.backend import get_store
+    from retrieval.doc_graph import get_graph
+    from retrieval.registry import DocRegistry
+    from retrieval.tags_manifest import apply_manifest, manifest_path
+
+    path = manifest_path()
+    if not path.exists():
+        return f"❌ 找不到 {path}\n   先用 /add_folder 生成它。"
+
+    res = apply_manifest(registry=DocRegistry(), graph=get_graph(), store=get_store())
+
+    lines = [
+        f"✅ 改了 {len(res['updated'])} 篇的 tag，"
+        f"建边 {res['edges'].get('sem', 0)} 条语义边"
+        f"（mode={res['edges'].get('mode')}）"
+    ]
+    if res["blank"]:
+        lines.append(f"⏭  {len(res['blank'])} 篇 tag 留空，跳过（没覆盖）")
+    if res["unchanged"]:
+        lines.append(f"=  {len(res['unchanged'])} 篇 tag 没变")
+    if res["unresolved"]:
+        lines.append(f"⚠️ 清单里有 {len(res['unresolved'])} 个文件在库里找不到：")
+        for n in res["unresolved"][:8]:
+            lines.append(f"    {n}")
+    if res["ambiguous"]:
+        lines.append(f"⚠️ 同名多篇，没法确定是哪篇：{res['ambiguous'][:5]}")
+    if res["unparsed"]:
+        lines.append(f"⚠️ {len(res['unparsed'])} 行没能解析（不是列表项）：")
+        for u in res["unparsed"][:5]:
+            lines.append(f"    {u}")
+    return "\n".join(lines)
+
+
+def cmd_save_qa(messages: list[dict], thread_id: str, title: str = "") -> str:
+    """/save_qa —— 把选中的那段对话存成一篇 QA 文档。
+
+    ⚠️ messages 是 CLI 适配器选好的那一段（每条带 role / content / cited）。
+       cited = 这条回答【真正引用过】的 doc_id —— 用它建 qa 边，
+       比"从轨迹反查"的兜底路径准。
+    """
+    from llm import build_model
+    from retrieval.qa_docs import ChatMessage, save_qa_doc, source_doc_ids, summarize_chat
+
+    if not messages:
+        return "（没有可保存的对话）"
+
+    chat = [
+        ChatMessage(
+            index=i,
+            role=m["role"],
+            content=m["content"],
+            preview=m["content"].replace("\n", " ").strip()[:60],
+        )
+        for i, m in enumerate(messages)
+    ]
+    body = summarize_chat(chat, build_model())
+
+    cited: list[str] = []
+    for m in messages:
+        for d in m.get("cited") or []:
+            if d not in cited:
+                cited.append(d)
+
+    # ⚠️ 兜底：模型没给"用到的资料"清单 → cited 是空的，
+    #    退回"轨迹 + 正文里的《…》"（召回级，最多 5 篇，GUI 也是这么做的）。
+    fallback = False
+    if not cited:
+        user_inputs = [m["content"] for m in messages if m["role"] == "user"]
+        cited, _notes = source_doc_ids(thread_id, user_inputs, body)
+        fallback = True
+
+    t = (title or "").strip()
+    if not t:
+        for m in messages:
+            if m["role"] == "user":
+                t = m["content"].replace("\n", " ").strip()[:30]
+                break
+    t = t or "对话记录"
+
+    res = save_qa_doc(
+        title=t, body=body, tags=[], thread_id=thread_id, source_doc_ids=cited
+    )
+    if not res.get("ok"):
+        return f"❌ 保存失败：{res.get('error')}"
+
+    how = "，兜底路径" if fallback and cited else ""
+    return (
+        f"✅ 已保存 **{res['title']}**（`{res['doc_id']}`）\n"
+        f"   文件：{res['path']}\n"
+        f"   qa 边：{res['edges']} 条"
+        + (f"（连向 {len(cited)} 篇原始文档{how}）" if cited else "（没找到原始文档）")
     )
 
 
@@ -228,6 +375,14 @@ def run(text: str, graph: Any = None, cfg: dict | None = None) -> str | None:
     cmd = parts[0]
     arg = parts[1].strip() if len(parts) > 1 else ""
 
+    if cmd == "/add_folder":
+        return cmd_add_folder(arg)
+    if cmd == "/apply_tags":
+        return cmd_apply_tags()
+    if cmd == "/save_qa":
+        # ⚠️ 交互式选起点（↑ 翻历史 + 回车）由 CLI 适配器做 ——
+        #    GUI 里是 ⭐ 勾选，MCP 里是宿主模型决定。这里只回一句提示。
+        return "__SAVE_QA__"
     if cmd == "/listdoc":
         return cmd_listdoc()
     if cmd == "/deldoc":
