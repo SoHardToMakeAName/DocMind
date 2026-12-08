@@ -311,9 +311,13 @@ EMBEDDING_MODEL_PATH = Path(
 # ── 信号采集（自进化的燃料）────────────────────────
 SIGNAL_DB_PATH = os.getenv(
     "SIGNAL_DB_PATH",
-    str(Path(__file__).resolve().parent / "data" / "signals.sqlite"),
+    str(DATA_DIR / "signals.sqlite"),
 )
 """轨迹库路径。数据在这里落盘 —— 评测和自进化都读它。
+
+⚠️ 跟 DATA_DIR 走（2026-12-08 改）：原先写死在代码目录，
+   多知识库时所有库的轨迹混进同一个文件。
+   默认库（DATA_DIR = 代码旁边的 data/）路径不变，现有的轨迹库不用搬。
 
 ⚠️ 必须【在线埋点】：轨迹是当时的行为记录，事后没法从状态反推。
 """
