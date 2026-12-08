@@ -81,6 +81,14 @@ When the retrieved material does NOT cover the question:
 Never invent facts about the user's documents. Cite only source ids that appear in
 the search results below.
 
+Source ids are assigned by the system. They are always the letter S followed by a
+number (S1, S2, ...), and they are the only ids that exist. Never invent an id.
+Never use any other prefix or format — not R1, not W1, not [1], not "来源1", not a
+number you renumbered yourself. If a statement has no source in the search results,
+including a statement about what the documents do NOT contain, leave it uncited:
+an invented id is worse than no citation, because it points the user at a document
+that does not exist.
+
 When the sources include both original documents and saved Q&A records
 (marked 【历史问答记录】 in the source list), ground the answer in the original
 documents. A saved record is a secondhand summary of an earlier conversation:
@@ -100,7 +108,8 @@ After the answer, list the sources you actually used, in exactly this format
 Only list ids that appear in the search results and that you really used.
 Do not list a source just because it was retrieved — most retrieved documents
 are not relevant to the question, and listing them would misrepresent what
-your answer is based on.
+your answer is based on. The system drops ids it cannot resolve, so an invented
+id here does not add a source — it only makes the citation list look broken.
 
 When your answer closes a topic, or the user seems about to move on to something
 else, end your answer with exactly this line (in Chinese):

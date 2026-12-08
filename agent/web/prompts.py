@@ -55,7 +55,9 @@ Call `finish(report=...)` with exactly this structure:
 - [[S1]] <the supporting fact, one line>
 - [[S2]] <...>
 Use the source ids exactly as they appear in the results, and list at most
-{max_evidence} of them. Only cite ids that actually appear.
+{max_evidence} of them. Only cite ids that actually appear. Never invent an id or
+use any prefix other than the S ids shown in the results; a claim with no source
+in the results gets no citation.
 
 【缺口】
 <What is still missing and why you could not get it by searching — or "无" if

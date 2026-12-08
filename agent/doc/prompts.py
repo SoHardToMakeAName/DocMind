@@ -115,7 +115,9 @@ answer from the excerpt.
 - [[S2]] <...>
 Use the source ids exactly as they appear in the results. List at most
 {max_evidence} of them, and only cite ids that actually appear. If the answer
-rests on no material, write 无.
+rests on no material, write 无. Never invent an id or use any prefix other than
+the S ids shown in the results; a claim with no source in the results gets no
+citation.
 
 【缺口】
 <What is still missing and what would fill it — a concrete web search query
