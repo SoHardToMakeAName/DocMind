@@ -57,12 +57,15 @@ Rules worth remembering
 WRITE_INSTRUCTIONS = """\
 
 Write tools (only present when the server is started with MCP_ENABLE_WRITE=1)
-- `add_document`      index a file and tag it. A file outside the library's
-                      document folder returns needs_confirmation and does nothing —
-                      ask the user, then retry with user_confirmed=True.
+- `add_folder`        build a library from a folder: copies its documents in, indexes
+                      them, and writes a tags.md manifest with blank tags. Returns
+                      needs_confirmation first — ask the user, then retry with
+                      user_confirmed=True. Afterwards ask the user to fill in
+                      tags.md, then call apply_tags.
+- `apply_tags`        apply the tags the user filled into tags.md and rebuild the
+                      affected edges. Blank entries are skipped.
+- `add_document`      index a single file and tag it.
 - `add_tags`          APPEND tags to an existing document and rebuild its edges.
-                      Pass doc_id when you have it; an inexact path returns
-                      candidates and changes nothing — ask the user, do not guess.
 - `save_qa`           save this conversation as a QA document. Not idempotent.
 - `rebuild_graph`     full graph rebuild. Only when the user explicitly asks —
                       DocMind already rebuilds on its own at a 10% threshold.

@@ -138,7 +138,20 @@ CONTEXT_KEEP_RECENT = 4
 """
 
 # ── 文档库（入库源头）───────────────────────────────────
-DATA_DIR = Path(__file__).resolve().parent / "data"
+CODE_DATA_DIR = Path(__file__).resolve().parent / "data"
+"""代码自带的默认数据目录（向后兼容用，别的地方拿它判断"是不是默认库"）。"""
+
+DATA_DIR = Path(os.getenv("DOCMIND_DATA_DIR") or CODE_DATA_DIR).expanduser().resolve()
+"""数据根目录。
+
+⚠️ 默认 = 代码旁边的 data/（行为和以前完全一样）。
+   MCP server 会在启动时把它指到【当前项目文件夹下的 docmind/data】——
+   见 mcp_server/__main__.py。这样不同项目各有自己的知识库，
+   而 GUI / CLI 直接从 docmind 目录跑时不受影响。
+
+⚠️ 一旦换了 DATA_DIR，Qdrant collection 名要跟着变（见 QDRANT_COLLECTION），
+   否则两个库共用一个 Qdrant server 时会写进同一个 collection。
+"""
 
 DOCUMENTS_DIR = Path(os.getenv("DOCUMENTS_DIR", str(DATA_DIR / "documents")))
 """★ 主人放测试文档的目录。
@@ -265,7 +278,26 @@ QDRANT_API_KEY = os.getenv("QDRANT_API_KEY", "")
 QDRANT_TIMEOUT = int(os.getenv("QDRANT_TIMEOUT", "60"))
 """server 模式的单次请求超时（秒）。嵌入式模式忽略。"""
 
-QDRANT_COLLECTION = os.getenv("QDRANT_COLLECTION", "child_chunks")
+def _default_collection() -> str:
+    """子块向量集合名。
+
+    ⚠️ 默认库（DATA_DIR == 代码旁边的 data/）用 child_chunks —— 名字不变，
+       现有的向量继续有效。
+    ⚠️ 别的库（DATA_DIR 被指到别处）用【路径哈希】派生名字 ——
+       否则两个库共用一个 Qdrant server 时会写进同一个 collection，
+       检索会互相召回对方的文档，而且【不报错】。
+    """
+    if os.getenv("QDRANT_COLLECTION"):
+        return os.environ["QDRANT_COLLECTION"]
+    if DATA_DIR == CODE_DATA_DIR.resolve():
+        return "child_chunks"
+    import hashlib
+
+    h = hashlib.sha1(str(DATA_DIR).encode("utf-8")).hexdigest()[:8]
+    return f"child_chunks_{h}"
+
+
+QDRANT_COLLECTION = _default_collection()
 """子块向量集合名。"""
 
 EMBEDDING_MODEL_PATH = Path(

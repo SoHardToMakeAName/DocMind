@@ -725,6 +725,154 @@ def _delete_document(doc_id, title, user_confirmed: bool) -> dict:
     }
 
 
+# ══════════════════════════════════════════════════════════
+# 工具 6：add_folder —— 从零建库
+# ══════════════════════════════════════════════════════════
+def add_folder(path: str, user_confirmed: bool = False) -> dict:
+    """Build a knowledge base from a folder: copy its documents in and index them.
+
+    This is the fast way to start a library. It does three things:
+      1. copies every supported file (.md / .txt / .pdf) from `path` into the
+         library's document folder, FLAT (no subdirectories) — so documents are
+         never scattered across folders;
+      2. indexes them (chunk + embed + registry);
+      3. writes a `tags.md` manifest in the document folder listing every file
+         with its tags left blank (pre-filled when the document already has tags).
+
+    It does NOT build graph edges — tags are the only input to semantic edge
+    building, and they are still blank.
+
+    Because it copies files into the user's library, the first call returns
+    status="needs_confirmation" with the file list and does nothing. Show the
+    list to the user, and call again with user_confirmed=True only after they
+    agree. Do not set it on their behalf.
+
+    Next step for the user: fill in the tags in tags.md, then call apply_tags.
+    Tell them the manifest path returned here.
+
+    Args:
+        path: Path to the folder to import. Absolute, or relative to the server's
+            working directory.
+        user_confirmed: Set True ONLY after the user has approved the copy.
+
+    Returns:
+        dict: {status, ...}. status is "added" / "needs_confirmation" / "error".
+    """
+    with AGENT_LOCK:
+        return _add_folder(path, user_confirmed)
+
+
+def _add_folder(path: str, user_confirmed: bool) -> dict:
+    from retrieval.backend import get_store
+    from retrieval.folder_import import import_folder, preview_import
+
+    prev = preview_import(path)
+    if not prev.get("ok"):
+        return {"status": "error", "error": prev["error"]}
+
+    if not user_confirmed:
+        files = prev["files"]
+        return {
+            "status": "needs_confirmation",
+            "source": prev["source"],
+            "target": prev["target"],
+            "file_count": prev["file_count"],
+            "total_bytes": prev["total_bytes"],
+            "files": files[:20],
+            "files_truncated": len(files) > 20,
+            "reason": (
+                "These files will be COPIED into the library's document folder "
+                "(flat, no subdirectories)."
+            ),
+            "next_step": (
+                "Show the user the source, target and file list, and ask whether "
+                "to import. Only after they agree, call add_folder again with "
+                "user_confirmed=True."
+            ),
+        }
+
+    res = import_folder(path, store=get_store())
+    if not res.get("ok"):
+        return {"status": "error", "error": res["error"]}
+
+    return {
+        "status": "added",
+        "source": res["source"],
+        "target": res["target"],
+        "copied": res["copied"],
+        "copied_count": res["copied_count"],
+        "ingest_errors": res["ingest_errors"],
+        "documents": res["documents"],
+        "manifest": res["manifest"],
+        "manifest_new_entries": res["manifest_new_entries"],
+        "next_step": (
+            "Tags are still blank, so no graph edges were built. Ask the user to "
+            f"fill in the tags in {res['manifest']}, then call apply_tags."
+        ),
+    }
+
+
+# ══════════════════════════════════════════════════════════
+# 工具 7：apply_tags —— 按 tags.md 批量打 tag
+# ══════════════════════════════════════════════════════════
+def apply_tags() -> dict:
+    """Apply the tags the user filled into tags.md, then rebuild the affected edges.
+
+    Reads `tags.md` in the library's document folder (written by add_folder) and,
+    for every file whose tag list is not blank, REPLACES that document's tags with
+    exactly what the manifest says. Files left blank are skipped, so an unfinished
+    manifest never wipes existing tags.
+
+    For the documents whose tags changed, their old semantic edges are dropped and
+    rebuilt from the new tags — the same thing the GUI's /tag command does.
+
+    Call it after the user says they have filled in tags.md. If the manifest does
+    not exist, run add_folder first.
+
+    Returns:
+        dict: {status, updated, unchanged, blank, unresolved, ambiguous,
+            unparsed, edges}. `unresolved` lists manifest entries with no matching
+            document, and `unparsed` lists lines that could not be parsed — report
+            both to the user instead of guessing.
+    """
+    with AGENT_LOCK:
+        from retrieval.backend import get_store
+        from retrieval.doc_graph import get_graph
+        from retrieval.registry import DocRegistry
+        from retrieval.tags_manifest import apply_manifest, manifest_path
+
+        path = manifest_path()
+        if not path.exists():
+            return {
+                "status": "error",
+                "error": f"No manifest at {path}. Call add_folder first — it "
+                "writes tags.md.",
+            }
+
+        try:
+            res = apply_manifest(
+                registry=DocRegistry(), graph=get_graph(), store=get_store()
+            )
+        except FileNotFoundError as exc:
+            return {"status": "error", "error": str(exc)}
+
+        return {
+            "status": "applied",
+            "updated_count": len(res["updated"]),
+            "updated": res["updated"],
+            "unchanged": res["unchanged"],
+            "blank": res["blank"],
+            "unresolved": res["unresolved"],
+            "ambiguous": res["ambiguous"],
+            "unparsed": res["unparsed"],
+            "edges": res["edges"],
+            "next_step": (
+                "If unresolved or unparsed is non-empty, show those entries to the "
+                "user and ask how to fix them — do not guess."
+            ),
+        }
+
+
 # ── 注册 ──────────────────────────────────────────────────
 def register_write_tools(mcp) -> None:
     """把写工具注册到 MCP server 上。
@@ -764,5 +912,18 @@ def register_write_tools(mcp) -> None:
         delete_document,
         annotations=ToolAnnotations(
             read_only_hint=False, destructive_hint=True, idempotent_hint=True
+        ),
+    )
+    # ⚠️ add_folder 复制文件进库（不删东西）→ 不标 destructive
+    mcp.add_tool(
+        add_folder,
+        annotations=ToolAnnotations(
+            read_only_hint=False, destructive_hint=False, idempotent_hint=True
+        ),
+    )
+    mcp.add_tool(
+        apply_tags,
+        annotations=ToolAnnotations(
+            read_only_hint=False, destructive_hint=False, idempotent_hint=True
         ),
     )
