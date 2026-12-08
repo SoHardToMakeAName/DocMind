@@ -29,8 +29,10 @@
 | 项 | 要求 |
 |---|---|
 | Python | 3.12 |
-| GPU | NVIDIA（CUDA），6GB 显存起步 |
+| GPU | 可选：有 NVIDIA（CUDA）就用（6GB 显存起步），没有自动降到 CPU（慢一些） |
 | API key | 任意 OpenAI 兼容的 LLM 服务、Tavily（不填则只用本地文档） |
+
+下面的命令按 Windows 写，Linux / macOS 把 `.venv/Scripts/python.exe` 换成 `.venv/bin/python`；锁文件里 Windows 专属的包带平台标记，会自动跳过。`DOCMIND_DEVICE=cpu` 可以强制用 CPU。
 
 ### 第一步：装依赖
 
@@ -39,6 +41,7 @@ git clone https://github.com/SoHardToMakeAName/DocMind.git && cd DocMind
 
 uv venv --python 3.12 .venv
 # CUDA 版 torch（PyPI 上的 Windows 版是 CPU-only，要单独装）
+# 没有 NVIDIA 显卡：换成 CPU 源 https://download.pytorch.org/whl/cpu（macOS 用 PyPI 的即可）
 uv pip install --python .venv --index-url https://download.pytorch.org/whl/cu128 torch==2.11.0
 uv pip install --python .venv -r requirements.lock.txt
 ```
@@ -89,6 +92,7 @@ TAVILY_API_KEY=tvly-...        # 联网搜索，不填则只用本地文档
 ```bash
 # 1. 官方 Windows 版 qdrant.exe 放到 data\qdrant_server\（https://github.com/qdrant/qdrant/releases）
 # 2. 启动 server：数据落在 data\qdrant_server\storage\，面板 http://127.0.0.1:6333/dashboard
+#    （脚本目前只有 Windows 版；其他系统用嵌入式模式，或自己起一个 Qdrant server）
 scripts\start_qdrant.bat
 # 3. 一次性迁移（只读本地、只写 server；本地数据留着，unset QDRANT_URL 就能回滚）
 .venv/Scripts/python.exe scripts/migrate_qdrant_server.py

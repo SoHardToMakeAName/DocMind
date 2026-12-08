@@ -308,6 +308,16 @@ EMBEDDING_MODEL_PATH = Path(
 )
 """本地嵌入模型目录（不联网）。"""
 
+# ── 本地模型的运行设备 ──────────────────────────────────
+DEVICE = os.getenv("DOCMIND_DEVICE", "").strip().lower()
+"""嵌入 / 精排模型跑在哪个设备上。
+
+留空（默认）= 自动：有 CUDA 用 CUDA，没有就降到 CPU —— CPU 能跑，只是慢一些。
+DOCMIND_DEVICE=cpu 可以强制用 CPU（有显卡时也生效，比如把显存让给别的进程）。
+其他取值按 torch 的设备名原样传给模型（cuda:0 之类）。
+"""
+
+
 # ── 信号采集（自进化的燃料）────────────────────────
 SIGNAL_DB_PATH = os.getenv(
     "SIGNAL_DB_PATH",

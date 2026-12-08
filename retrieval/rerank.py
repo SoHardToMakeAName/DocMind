@@ -63,7 +63,8 @@ class Reranker:
         if device is None:
             import torch
 
-            device = "cuda" if torch.cuda.is_available() else "cpu"
+            # ⚠️ 没显卡不能直接崩 —— 降到 CPU 照样能用（慢一些）。
+            device = config.DEVICE or ("cuda" if torch.cuda.is_available() else "cpu")
 
         self.device = device
         self.max_length = max_length

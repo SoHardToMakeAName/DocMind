@@ -29,8 +29,12 @@ Raw files, vectors and conversation history all stay under the local `data/` dir
 | Item | Requirement |
 |---|---|
 | Python | 3.12 |
-| GPU | NVIDIA (CUDA), 6GB VRAM or more |
+| GPU | Optional: an NVIDIA (CUDA) GPU is used when present (6GB VRAM or more); otherwise the models fall back to CPU (slower) |
 | API keys | Any OpenAI-compatible LLM service, plus Tavily (leave it out to use local documents only) |
+
+The commands below are written for Windows; on Linux / macOS use `.venv/bin/python` instead of
+`.venv/Scripts/python.exe`. Windows-only packages in the lock file carry platform markers and are
+skipped elsewhere. Set `DOCMIND_DEVICE=cpu` to force CPU.
 
 ### Step 1: install dependencies
 
@@ -39,6 +43,7 @@ git clone https://github.com/SoHardToMakeAName/DocMind.git && cd DocMind
 
 uv venv --python 3.12 .venv
 # CUDA build of torch (the PyPI wheel for Windows is CPU-only)
+# Without an NVIDIA GPU use the CPU index instead: https://download.pytorch.org/whl/cpu (macOS: PyPI is fine)
 uv pip install --python .venv --index-url https://download.pytorch.org/whl/cu128 torch==2.11.0
 uv pip install --python .venv -r requirements.lock.txt
 ```
@@ -99,6 +104,7 @@ a config file. It is a shared passphrase you pick yourself; server and client mu
 ```bash
 # 1. Put the official Windows qdrant.exe in data\qdrant_server\ (https://github.com/qdrant/qdrant/releases)
 # 2. Start the server: data goes to data\qdrant_server\storage\, dashboard at http://127.0.0.1:6333/dashboard
+#    (the script is Windows-only for now; elsewhere use embedded mode or start a Qdrant server yourself)
 scripts\start_qdrant.bat
 # 3. One-off migration (reads local, writes server only; local data stays, unset QDRANT_URL to roll back)
 .venv/Scripts/python.exe scripts/migrate_qdrant_server.py

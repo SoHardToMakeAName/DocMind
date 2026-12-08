@@ -43,22 +43,31 @@ class Embedder:
     def __init__(
         self,
         model_path: str | Path | None = None,
-        device: str = "cuda",
+        device: str | None = None,
         use_sparse: bool = True,
     ):
         self.model_path = str(model_path or config.EMBEDDING_MODEL_PATH)
         self._use_sparse = use_sparse
         self._lock = threading.Lock()
 
+        if device is None:
+            import torch
+
+            # ⚠️ 没显卡不能直接崩 —— 降到 CPU 照样能用（慢一些）。
+            device = config.DEVICE or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = device
+
         from sentence_transformers import SentenceTransformer
 
         # ⚠️ device 是 SentenceTransformer 的【顶层参数】，不能塞进 model_kwargs
         #    （塞进去会被 splat 给 transformer 的构造器 → Qwen3Model 不认）
-        #    dtype 才走 model_kwargs（transformers 5.x 认 dtype）
+        #    dtype 才走 model_kwargs（transformers 5.x 认 dtype）。
+        #    fp16 只在 CUDA 上开；CPU 上显式用 float32 ——
+        #    模型 config 里写的是 bfloat16，CPU 上跑半精度反而更慢。
         self._dense = SentenceTransformer(
             self.model_path,
             device=device,
-            model_kwargs={"dtype": "float16"},
+            model_kwargs={"dtype": "float16" if device == "cuda" else "float32"},
         )
         self._dim = self._dense.get_embedding_dimension()  # 老名字有 FutureWarning
 
