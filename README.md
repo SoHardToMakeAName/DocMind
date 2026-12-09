@@ -308,6 +308,12 @@ docmind/
 - **Skill 自进化** —— 把反复验证有效的检索式改写、追问模式固化成可复用的 skill，用评测门禁决定
   谁能上线（现在只有信号采集和离线评测）
 
+## 🙏 致谢
+
+本项目由 AI coding 辅助实现。
+
+本项目借鉴了 [agentic-rag-for-dummies](https://github.com/GiovanniPasq/agentic-rag-for-dummies) 和 [deep-search-pro](https://github.com/waseens/deep-search-pro) 两个开源项目，我们对它们表示感谢。
+
 ## 📄 License
 
 [Apache License 2.0](LICENSE)

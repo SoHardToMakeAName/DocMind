@@ -363,6 +363,12 @@ DocMind/
   into reusable skills, and let an evaluation gate decide which ones ship (today there is only
   signal collection and offline evaluation)
 
+## 🙏 Acknowledgements
+
+This project was built with the assistance of AI coding.
+
+It draws on two open-source projects — [agentic-rag-for-dummies](https://github.com/GiovanniPasq/agentic-rag-for-dummies) and [deep-search-pro](https://github.com/waseens/deep-search-pro) — and we thank their authors.
+
 ## 📄 License
 
 [Apache License 2.0](LICENSE)
